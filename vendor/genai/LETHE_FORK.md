@@ -5,7 +5,9 @@ applied via `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 ## Why fork
 
-Exactly one reason: **per-message `cache_control` on the OpenAI adapter.**
+The fork preserves **per-message `cache_control` on the OpenAI adapter**,
+adds GPT-6 routing support, and replays signed Claude thinking blocks in tool
+chains until these changes are included in a stable upstream release.
 
 Upstream reads `cache_control` at the *request* level and maps it to OpenAI's
 native `prompt_cache_retention` field. It never emits a per-message marker on
@@ -23,7 +25,12 @@ See <https://openrouter.ai/docs/features/prompt-caching>.
 
 ## Patch surface (vs upstream 0.6.5)
 
-Four files, one behaviour change:
+The prompt-cache patch spans four files. GPT-6 compatibility updates
+`adapter_kind.rs` to infer the Responses adapter and
+`openai/adapter_shared.rs` to use `max_completion_tokens`. Claude 5 tool-use
+compatibility updates `anthropic/adapter_shared.rs` and
+`anthropic/streamer.rs` to retain signed thinking blocks with tool calls and
+replay them before the corresponding `tool_use` block.
 
 - `src/adapter/adapters/openai/adapter_shared.rs`: in
   `into_openai_request_parts()`, capture `cache_control` off each message and,
@@ -34,9 +41,10 @@ Four files, one behaviour change:
   file's `tests` module.
 - `src/adapter/adapters/anthropic/adapter_shared.rs`: `cache_control_to_json()`
   visibility widened from private to `pub(in crate::adapter::adapters)` so the
-  OpenAI path can reuse it. No behaviour change. The wire format we emit *is*
-  Anthropic's, so both paths must agree on this mapping by construction rather
-  than through a copy that can drift.
+  OpenAI path can reuse it. It also preserves Claude signed thinking blocks on
+  response parsing and request replay.
+- `src/adapter/adapters/anthropic/streamer.rs`: captures signed thinking blocks
+  from streaming responses and attaches them to the following tool call.
 - `src/adapter/adapters/openai_resp/adapter_impl.rs`: one added test,
   `lethe_fork_agent_turn_on_a_gpt5_reasoning_model`. No production code touched.
   It pins the request shape a Lethe agent turn produces for gpt-5 — the URL,

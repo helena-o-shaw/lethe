@@ -185,17 +185,17 @@ Lethe routes chat through `genai`. The runtime supports both API-key and subscri
 
 | Provider | Auth | Example `LLM_MODEL` |
 |----------|------|---------------------|
-| Anthropic (API key) | `ANTHROPIC_API_KEY` | `claude-opus-4-7` |
-| Anthropic (Claude Pro/Max) | `lethe login anthropic` → token file | `claude-opus-4-7` |
-| OpenAI (API key) | `OPENAI_API_KEY` | `gpt-5.5` |
-| OpenAI (ChatGPT Plus/Pro) | `lethe login openai` → token file | `gpt-5.5` |
-| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/moonshotai/kimi-k2.6` |
-| OpenCode Go | `OPENCODE_GO_API_KEY` | `opencode-go/kimi-k2.6` |
+| Anthropic (API key) | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
+| Anthropic (Claude Pro/Max) | `lethe login anthropic` → token file | `claude-opus-5-5` |
+| OpenAI (API key) | `OPENAI_API_KEY` | `gpt-6-sol` |
+| OpenAI (ChatGPT Plus/Pro) | `lethe login openai` → token file | `gpt-6-sol` |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/anthropic/claude-opus-5.5` |
+| OpenCode Go | `OPENCODE_GO_API_KEY` | `opencode-go/kimi-k3` |
 | Local OpenAI-compatible | `LLM_API_BASE` + `OPENAI_API_KEY=local` | `openai/gemma-4-31B-it-Q8_0.gguf` |
 
-[OpenCode Go](https://opencode.ai/zen/go) is a budget-friendly gateway ($5–$10/month) to a curated set of open models. Unlike the other providers it speaks **different wire protocols per model** — some models expect the OpenAI API, others the Anthropic Messages API — so each catalog entry declares its protocol and the router selects the matching adapter automatically. No subscription/OAuth path; API key only.
+[OpenCode Go](https://opencode.ai/docs/go/) is a gateway to a curated set of models. It serves models through Chat Completions, Responses, or Anthropic Messages, so each catalog entry declares its protocol and the router selects the matching adapter. No subscription/OAuth path; API key only.
 
-`LLM_PROVIDER` is optional but useful when a model id does not carry a provider prefix — for example `LLM_PROVIDER=openrouter` with `LLM_MODEL=moonshotai/kimi-k2.6`. Subscription auth also requires `LLM_PROVIDER=openai` or `LLM_PROVIDER=anthropic` so the router picks the OAuth path instead of looking for an API key (the `lethe login` commands set this for you).
+`LLM_PROVIDER` is optional but useful when a model id does not carry a provider prefix — for example `LLM_PROVIDER=openrouter` with `LLM_MODEL=anthropic/claude-opus-5.5`. Subscription auth also requires `LLM_PROVIDER=openai` or `LLM_PROVIDER=anthropic` so the router picks the OAuth path instead of looking for an API key (the `lethe login` commands set this for you).
 
 `LLM_MODEL_AUX` defaults to the main model and is used for lightweight/background calls.
 

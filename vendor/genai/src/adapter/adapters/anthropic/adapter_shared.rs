@@ -17,6 +17,17 @@ use tracing::warn;
 use value_ext::JsonValueExt;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_THINKING_PREFIX: &str = "anthropic-thinking:";
+
+fn replay_thinking_blocks(signatures: Option<&Vec<String>>) -> Vec<Value> {
+	signatures
+		.into_iter()
+		.flatten()
+		.filter_map(|signature| signature.strip_prefix(ANTHROPIC_THINKING_PREFIX))
+		.filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+		.filter(|block| matches!(block.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking")))
+		.collect()
+}
 
 // NOTE: For Anthropic, the max_tokens must be specified.
 //       To avoid surprises, the default value for genai is the maximum for a given model.
@@ -248,6 +259,7 @@ impl AnthropicAdapter {
 							}
 							ContentPart::ToolCall(tool_call) => {
 								has_tool_use = true;
+								values.extend(replay_thinking_blocks(tool_call.thought_signatures.as_ref()));
 								// Anthropic API requires `input` to be an object, never null.
 								// Streaming parsers may produce null arguments when deltas are
 								// missing or empty; fall back to an empty object in that case.
@@ -516,6 +528,7 @@ impl AnthropicAdapter {
 		let json_content_items: Vec<Value> = body.x_take("content")?;
 
 		let mut reasoning_content: Vec<String> = Vec::new();
+		let mut pending_thinking = Vec::new();
 
 		for mut item in json_content_items {
 			let typ: String = item.x_take("type")?;
@@ -524,7 +537,13 @@ impl AnthropicAdapter {
 					let part = ContentPart::from_text(item.x_take::<String>("text")?);
 					content.push(part);
 				}
-				"thinking" => reasoning_content.push(item.x_take("thinking")?),
+				"thinking" | "redacted_thinking" => {
+					if let Some(text) = item.get("thinking").and_then(Value::as_str) {
+						reasoning_content.push(text.to_string());
+					}
+					item.x_insert("type", typ)?;
+					pending_thinking.push(format!("{ANTHROPIC_THINKING_PREFIX}{item}"));
+				}
 				"tool_use" => {
 					let call_id = item.x_take::<String>("id")?;
 					let fn_name = item.x_take::<String>("name")?;
@@ -534,7 +553,7 @@ impl AnthropicAdapter {
 						call_id,
 						fn_name,
 						fn_arguments,
-						thought_signatures: None,
+						thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
 					};
 
 					let part = ContentPart::ToolCall(tool_call);
@@ -917,8 +936,23 @@ mod tests {
 	use super::*;
 	use crate::ServiceTarget;
 	use crate::adapter::{Adapter, ServiceType};
-	use crate::chat::{ChatOptions, ChatRequest, JsonSpec, Tool, ToolChoice};
+	use crate::chat::{ChatMessage, ChatOptions, ChatRequest, JsonSpec, Tool, ToolChoice};
 	use crate::resolver::AuthData;
+
+	#[test]
+	fn signed_thinking_block_is_replayed_before_tool_use() {
+		let thinking = json!({"type":"thinking","thinking":"","signature":"signed"});
+		let call = ToolCall {
+			call_id: "call_1".into(),
+			fn_name: "lookup".into(),
+			fn_arguments: json!({}),
+			thought_signatures: Some(vec![format!("anthropic-thinking:{thinking}")]),
+		};
+		let request = ChatRequest::new(vec![ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(call)]))]);
+		let parts = AnthropicAdapter::into_anthropic_request_parts(request).unwrap();
+		assert_eq!(parts.messages[0]["content"][0], thinking);
+		assert_eq!(parts.messages[0]["content"][1]["type"], "tool_use");
+	}
 
 	/// Regression guard: when both `reasoning_effort` and `JsonSpec` response format are set
 	/// on a model that uses the `output_config` effort API (e.g. `claude-sonnet-4-6`), both

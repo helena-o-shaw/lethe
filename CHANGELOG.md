@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased - Current LLM models and provider compatibility
+
+- Refreshed the curated model catalog, context limits, prices, setup examples,
+  and documentation to reflect currently published models from OpenAI,
+  Anthropic, Google, OpenRouter, and the other configured providers. The
+  catalog includes GPT-6, Claude 5, Gemini 3, Qwen 3.8, and current OpenCode Go
+  options.
+- Routed direct GPT-6 requests through OpenAI's Responses API and selected
+  the appropriate completion-token field. OpenCode Go routing now follows each
+  model's declared protocol.
+- Updated Claude request handling for current sampling restrictions and
+  preserved signed thinking blocks across streamed and non-streamed tool turns.
+  Documented the remaining compatibility changes in the vendored `genai`
+  fork.
+
 ## 0.27.0 - Typed background actor markers, client reply keyboards, full tool previews
 
 - **Background/system activity is now typed on the actor event wire**

@@ -76,8 +76,8 @@ pub struct HistoricalToolCall {
     pub call_id: String,
     pub fn_name: String,
     pub fn_arguments: serde_json::Value,
-    /// Reasoning continuation tokens emitted by thinking-capable models
-    /// (currently Gemini). Round-tripped so multi-turn tool chains preserve
+    /// Reasoning continuation data emitted by thinking-capable models.
+    /// Round-tripped so multi-turn tool chains preserve
     /// the model's internal reasoning state. `None` for providers that
     /// don't use this mechanism.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,11 +263,12 @@ impl LlmRouterConfig {
     }
 }
 
-/// The gpt-5 reasoning family: `gpt-5`, `gpt-5.4-mini`, `gpt-5.6-terra`, … The
-/// `gpt-5-chat*` variants are conversational, not reasoning models.
-fn is_gpt5_reasoning(model_name: &str) -> bool {
+/// OpenAI's GPT-5 and GPT-6 reasoning families. Chat variants are excluded.
+fn is_gpt_reasoning(model_name: &str) -> bool {
     let name = model_name.trim();
-    name.starts_with("gpt-5") && !name.starts_with("gpt-5-chat")
+    (name.starts_with("gpt-5") || name.starts_with("gpt-6"))
+        && !name.starts_with("gpt-5-chat")
+        && !name.starts_with("gpt-6-chat")
 }
 
 /// The o-series: `o1`, `o3-mini`, `o4-mini`, … but not `olive` or `o200k`.
@@ -286,14 +287,31 @@ fn is_o_series(model_name: &str) -> bool {
 /// sent, and only the caller knows the request is headed somewhere that cannot
 /// honour it.
 ///
-/// Relayed ids (`openrouter/…`, `opencode-go/…`) are left alone: the relay
-/// normalizes params for the upstream model, and those routes are unaffected.
+/// GPT-6 relays using the Responses API also need this restriction.
 fn rejects_sampling_params(model: &str) -> bool {
     let name = model.trim();
+    let name = name
+        .strip_prefix("openai/")
+        .or_else(|| name.strip_prefix("openrouter/openai/"))
+        .or_else(|| name.strip_prefix("opencode-go/"))
+        .unwrap_or(name);
+    let claude = model
+        .trim()
+        .strip_prefix("anthropic/")
+        .or_else(|| model.trim().strip_prefix("openrouter/anthropic/"))
+        .unwrap_or(model.trim());
+    if claude.starts_with("claude-opus-5")
+        || claude.starts_with("claude-fable-5")
+        || claude.starts_with("claude-sonnet-5")
+        || claude.starts_with("claude-opus-4-7")
+        || claude.starts_with("claude-opus-4-8")
+    {
+        return true;
+    }
     if name.contains('/') {
         return false;
     }
-    is_gpt5_reasoning(name) || is_o_series(name)
+    is_gpt_reasoning(name) || is_o_series(name)
 }
 
 #[derive(Clone)]
@@ -1156,11 +1174,17 @@ fn router_target_for_model(raw_model: &str, config: &LlmRouterConfig) -> Option<
     }
 
     if provider == "openrouter" || slash_provider == Some("openrouter") {
+        let model_name = strip_slash_provider(model, "openrouter").to_string();
+        let adapter = if model_name.starts_with("openai/gpt-6-") {
+            AdapterKind::OpenAIResp
+        } else {
+            AdapterKind::OpenAI
+        };
         return Some(RouterTarget {
             endpoint: OPENROUTER_ENDPOINT.to_string(),
             auth_env: "OPENROUTER_API_KEY".to_string(),
-            adapter: AdapterKind::OpenAI,
-            model_name: strip_slash_provider(model, "openrouter").to_string(),
+            adapter,
+            model_name,
         });
     }
 
@@ -1173,6 +1197,7 @@ fn router_target_for_model(raw_model: &str, config: &LlmRouterConfig) -> Option<
         let protocol = crate::llm::models::protocol_for_model(model);
         let adapter = match protocol {
             "anthropic" => AdapterKind::Anthropic,
+            "openai-responses" => AdapterKind::OpenAIResp,
             _ => AdapterKind::OpenAI,
         };
         return Some(RouterTarget {
@@ -1244,18 +1269,17 @@ fn strip_slash_provider<'a>(model: &'a str, provider: &str) -> &'a str {
 /// Adapter for `provider`, refined by the model where the protocol depends on
 /// it.
 ///
-/// OpenAI's gpt-5 reasoning family cannot combine function tools with reasoning
+/// OpenAI's GPT-5 and GPT-6 reasoning families cannot combine function tools with reasoning
 /// on `/v1/chat/completions` — the API rejects the request outright and points
 /// at `/v1/responses`, which supports both. An agent request always carries
-/// tools, so those models go to the Responses adapter; otherwise every gpt-5.x
-/// turn would have to give up reasoning to keep its tools.
+/// tools, so those models go to the Responses adapter; otherwise these turns
+/// would have to give up reasoning to keep their tools.
 ///
-/// Only the direct `openai` provider is upgraded. OpenRouter also speaks the
-/// OpenAI protocol but has no `/v1/responses`, and it has its own branch in
-/// [`router_target_for_model`] that pins `AdapterKind::OpenAI`.
+/// OpenRouter and OpenCode Go choose their adapters in dedicated branches of
+/// [`router_target_for_model`] according to their available endpoints.
 fn adapter_for(provider: &str, model_name: &str) -> Option<AdapterKind> {
     let adapter = adapter_for_provider(provider)?;
-    if provider == "openai" && adapter == AdapterKind::OpenAI && is_gpt5_reasoning(model_name) {
+    if provider == "openai" && adapter == AdapterKind::OpenAI && is_gpt_reasoning(model_name) {
         return Some(AdapterKind::OpenAIResp);
     }
     Some(adapter)
@@ -1728,14 +1752,25 @@ fn anthropic_assistant_content(content: MessageContent) -> Vec<Value> {
                     blocks.push(json!({"type": "text", "text": text}));
                 }
             }
-            ContentPart::ToolCall(call) => blocks.push(json!({
-                "type": "tool_use",
-                "id": call.call_id,
-                "name": map_tool_name_to_claude(&call.fn_name),
-                "input": call.fn_arguments,
-            })),
-            // Reasoning is dropped rather than replayed: Anthropic only accepts a
-            // thinking block back with its signature, and we don't carry those.
+            ContentPart::ToolCall(call) => {
+                if let Some(signatures) = &call.thought_signatures {
+                    for signature in signatures {
+                        if let Some(raw) = signature.strip_prefix("anthropic-thinking:")
+                            && let Ok(block) = serde_json::from_str::<Value>(raw)
+                            && matches!(block.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking"))
+                        {
+                            blocks.push(block);
+                        }
+                    }
+                }
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": call.call_id,
+                    "name": map_tool_name_to_claude(&call.fn_name),
+                    "input": call.fn_arguments,
+                }));
+            }
+            // Signed thinking blocks travel on the following tool call.
             ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_) => {}
             ContentPart::Binary(_) | ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
         }
@@ -1934,6 +1969,7 @@ struct AnthropicStreamState {
 
 enum StreamBlock {
     Text(String),
+    Thinking(Value),
     Tool {
         id: String,
         name: String,
@@ -1989,6 +2025,9 @@ impl AnthropicStreamState {
                             on_delta(&initial);
                         }
                     }
+                    "thinking" | "redacted_thinking" => {
+                        self.blocks[index] = StreamBlock::Thinking(block);
+                    }
                     "tool_use" => {
                         self.blocks[index] = StreamBlock::Tool {
                             id: block
@@ -2038,6 +2077,18 @@ impl AnthropicStreamState {
                             .unwrap_or_default();
                         if let StreamBlock::Tool { json, .. } = &mut self.blocks[index] {
                             json.push_str(partial);
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
+                            let previous = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                            let next = delta.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                            block["thinking"] = Value::String(format!("{previous}{next}"));
+                        }
+                    }
+                    "signature_delta" => {
+                        if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
+                            block["signature"] = delta.get("signature").cloned().unwrap_or(Value::Null);
                         }
                     }
                     _ => {}
@@ -2103,12 +2154,16 @@ impl AnthropicStreamState {
 
     fn into_response(self) -> ChatResponse {
         let mut parts = Vec::new();
+        let mut pending_thinking = Vec::new();
         for block in self.blocks {
             match block {
                 StreamBlock::Text(text) => {
                     if !text.is_empty() {
                         parts.push(ContentPart::Text(text));
                     }
+                }
+                StreamBlock::Thinking(block) => {
+                    pending_thinking.push(format!("anthropic-thinking:{block}"));
                 }
                 StreamBlock::Tool { id, name, json } => {
                     let fn_arguments = if json.trim().is_empty() {
@@ -2120,7 +2175,7 @@ impl AnthropicStreamState {
                         call_id: id,
                         fn_name: name,
                         fn_arguments,
-                        thought_signatures: None,
+                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
             }
@@ -2142,9 +2197,13 @@ impl AnthropicStreamState {
 
 fn anthropic_response_to_chat_response(data: Value, requested_model: &str) -> Result<ChatResponse> {
     let mut parts = Vec::new();
+    let mut pending_thinking = Vec::new();
     if let Some(blocks) = data.get("content").and_then(Value::as_array) {
         for block in blocks {
             match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "thinking" | "redacted_thinking" => {
+                    pending_thinking.push(format!("anthropic-thinking:{block}"));
+                }
                 "text" => {
                     if let Some(text) = block.get("text").and_then(Value::as_str)
                         && !text.is_empty()
@@ -2168,7 +2227,7 @@ fn anthropic_response_to_chat_response(data: Value, requested_model: &str) -> Re
                         call_id,
                         fn_name,
                         fn_arguments,
-                        thought_signatures: None,
+                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
                 _ => {}
@@ -2666,6 +2725,38 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_signed_thinking_survives_response_and_tool_replay() {
+        let thinking = json!({"type":"thinking","thinking":"","signature":"signed"});
+        let response = anthropic_response_to_chat_response(
+            json!({
+                "model":"claude-opus-5-5",
+                "content":[thinking, {"type":"tool_use","id":"call_1","name":"lookup","input":{}}]
+            }),
+            "claude-opus-5-5",
+        )
+        .unwrap();
+        let call = response.tool_calls()[0].clone();
+        assert_eq!(call.thought_signatures.as_ref().unwrap().len(), 1);
+        let replay = anthropic_assistant_content(MessageContent::from_parts(vec![ContentPart::ToolCall(call)]));
+        assert_eq!(replay[0], thinking);
+        assert_eq!(replay[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn anthropic_stream_captures_signed_thinking_for_tool_replay() {
+        let mut state = AnthropicStreamState::new("claude-opus-5-5");
+        let on_delta = |_: &str| {};
+        state.apply(&json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}), &on_delta);
+        state.apply(&json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}), &on_delta);
+        state.apply(&json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}), &on_delta);
+        state.apply(&json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}), &on_delta);
+        let response = state.into_response();
+        let signature = &response.tool_calls()[0].thought_signatures.as_ref().unwrap()[0];
+        let block: Value = serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
+        assert_eq!(block["signature"], "signed");
+    }
+
+    #[test]
     fn router_target_maps_openrouter_prefix_to_openai_compatible_endpoint() {
         let config = LlmRouterConfig {
             model: "openrouter/moonshotai/kimi-k2.6".to_string(),
@@ -2698,10 +2789,15 @@ mod tests {
     }
 
     #[test]
-    fn direct_openai_gpt5_routes_to_the_responses_adapter() {
-        // gpt-5 reasoning models reject function tools on /v1/chat/completions
+    fn direct_openai_reasoning_models_route_to_the_responses_adapter() {
+        // GPT-5 and GPT-6 reasoning models reject function tools on /v1/chat/completions
         // and must go to /v1/responses, which supports tools + reasoning.
-        for model in ["openai/gpt-5.6-terra", "openai/gpt-5.5", "openai/gpt-5.4-mini"] {
+        for model in [
+            "openai/gpt-6-astra",
+            "openai/gpt-6-sol",
+            "openai/gpt-6-luna",
+            "openai/gpt-5.6-terra",
+        ] {
             let config = config_for(model, "");
             let target = router_target_for_model(model, &config).unwrap();
             assert_eq!(
@@ -2724,18 +2820,32 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_gpt5_stays_on_chat_completions() {
-        // OpenRouter speaks the OpenAI protocol but exposes no /v1/responses.
-        let config = config_for("openrouter/openai/gpt-5.4", "");
+    fn openrouter_gpt6_uses_responses() {
+        let config = config_for("openrouter/openai/gpt-6-sol", "");
         let target = router_target_for_model(&config.model, &config).unwrap();
-        assert_eq!(target.adapter, AdapterKind::OpenAI);
+        assert_eq!(target.adapter, AdapterKind::OpenAIResp);
         assert_eq!(target.endpoint, OPENROUTER_ENDPOINT);
     }
 
     #[test]
-    fn openai_reasoning_models_drop_temperature() {
-        let config = config_for("gpt-5.6-terra", "openai");
-        for model in ["gpt-5.6-terra", "gpt-5.5", "gpt-5.4-mini", "gpt-5", "o3-mini", "o1"] {
+    fn opencode_go_responses_model_uses_responses_adapter() {
+        let model = "opencode-go/gpt-6-luna";
+        let target = router_target_for_model(model, &config_for(model, "")).unwrap();
+        assert_eq!(target.adapter, AdapterKind::OpenAIResp);
+        assert_eq!(target.endpoint, OPENCODE_GO_ENDPOINT);
+        assert_eq!(target.model_name, "gpt-6-luna");
+    }
+
+    #[test]
+    fn models_rejecting_sampling_parameters_drop_temperature() {
+        let config = config_for("gpt-6-sol", "openai");
+        for model in [
+            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+            "openai/gpt-6-sol", "openrouter/openai/gpt-6-sol", "opencode-go/gpt-6-luna",
+            "gpt-5.6-terra", "o3-mini",
+            "claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5",
+            "openrouter/anthropic/claude-opus-5.5",
+        ] {
             assert!(
                 config.chat_options(model).temperature.is_none(),
                 "{model} rejects a non-default temperature"
@@ -2746,14 +2856,14 @@ mod tests {
 
     #[test]
     fn everything_else_keeps_its_temperature() {
-        let config = config_for("claude-opus-4-8", "anthropic");
+        let config = config_for("claude-haiku-4-5", "anthropic");
         for model in [
-            "claude-opus-4-8",
+            "claude-haiku-4-5",
             "gpt-5-chat-latest",
             "gpt-4o",
             // Relayed ids are normalized by the relay, so they are left alone.
-            "openrouter/openai/gpt-5.4",
-            "openrouter/anthropic/claude-opus-4.7",
+            "openrouter/google/gemini-3.8-flash",
+            "claude-haiku-4-5",
         ] {
             assert_eq!(
                 config.chat_options(model).temperature,

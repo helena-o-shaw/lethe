@@ -320,7 +320,7 @@ impl AdapterKind {
 			|| model.starts_with("text-embedding")
 		// migh be a little generic on this one
 		{
-			if model.starts_with("gpt-5")
+			if model.starts_with("gpt-5") || model.starts_with("gpt-6")
 				|| (model.starts_with("gpt") && (model.contains("codex") || model.contains("pro")))
 			{
 				Ok(Self::OpenAIResp)

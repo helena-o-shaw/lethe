@@ -1,74 +1,230 @@
 {
-  "_updated": "2026-05-29",
-  "_note": "Curated model catalog for /model and /aux commands. Only recent models (≤5mo), tool-capable, ≥100k ctx. First entry per list is the wizard default.",
+  "_updated": "2026-09-28",
+  "_note": "Curated current tool-capable models with at least 100k context. First entry per list is the wizard default. Prices are USD per million input/output tokens; variable-tier prices show the base tier.",
   "openrouter": {
     "main": [
-      ["Kimi K2.6", "openrouter/moonshotai/kimi-k2.6", "$0.60/$2.80"],
-      ["Claude Opus 4.7", "openrouter/anthropic/claude-opus-4.7", "$5/$25"],
-      ["Claude Sonnet 4.6", "openrouter/anthropic/claude-sonnet-4.6", "$3/$15"],
-      ["Gemini 3.1 Pro", "openrouter/google/gemini-3.1-pro-preview", "$2/$12"],
-      ["GPT-5.5", "openrouter/openai/gpt-5.5", "$5/$30"],
-      ["GPT-5.4", "openrouter/openai/gpt-5.4", "$2.50/$15"],
-      ["GLM 5.1", "openrouter/z-ai/glm-5.1", "$1.20/$4"],
-      ["Kimi K2.5", "openrouter/moonshotai/kimi-k2.5", "$0.42/$2.20"],
-      ["Grok 4.20 Beta", "openrouter/x-ai/grok-4.20-beta", "$2/$6"],
-      ["Qwen 3.5 Plus", "openrouter/qwen/qwen3.5-plus-02-15", "$0.26/$1.56"]
+      [
+        "Claude Opus 5.5",
+        "openrouter/anthropic/claude-opus-5.5",
+        "$4/$20"
+      ],
+      [
+        "GPT-6 Sol",
+        "openrouter/openai/gpt-6-sol",
+        "$2/$10"
+      ],
+      [
+        "Claude Fable 5.1",
+        "openrouter/anthropic/claude-fable-5.1",
+        "$10/$50"
+      ],
+      [
+        "GPT-6 Astra",
+        "openrouter/openai/gpt-6-astra",
+        "$10/$50"
+      ],
+      [
+        "Claude Sonnet 5",
+        "openrouter/anthropic/claude-sonnet-5",
+        "$2/$10"
+      ],
+      [
+        "Gemini 3.1 Pro",
+        "openrouter/google/gemini-3.1-pro-preview",
+        "$2/$12"
+      ],
+      [
+        "Kimi K3",
+        "openrouter/moonshotai/kimi-k3",
+        "$3/$15"
+      ],
+      [
+        "Kimi K2.7 Code",
+        "openrouter/moonshotai/kimi-k2.7-code",
+        "$0.66/$3.30"
+      ],
+      [
+        "GLM 5.3",
+        "openrouter/z-ai/glm-5.3",
+        "$1.40/$4.40"
+      ],
+      [
+        "Grok 4.7",
+        "openrouter/x-ai/grok-4.7",
+        "$1.60/$4.80"
+      ],
+      [
+        "Qwen 3.8 Max",
+        "openrouter/qwen/qwen3.8-max-0902",
+        "$2/$6"
+      ]
     ],
     "aux": [
-      ["Gemini 3 Flash", "openrouter/google/gemini-3-flash-preview", "$0.50/$3"],
-      ["GPT-5.4 Nano", "openrouter/openai/gpt-5.4-nano", "$0.20/$1.25"],
-      ["Qwen 3.5 Flash", "openrouter/qwen/qwen3.5-flash-02-23", "$0.07/$0.26"],
-      ["Gemini 3.1 Flash Lite", "openrouter/google/gemini-3.1-flash-lite-preview", "$0.25/$1.50"],
-      ["Claude Haiku 4.5", "openrouter/anthropic/claude-haiku-4.5", "$1/$5"],
-      ["MiMo V2 Flash", "openrouter/xiaomi/mimo-v2-flash", "$0.09/$0.29"]
+      [
+        "Gemini 3.8 Flash",
+        "openrouter/google/gemini-3.8-flash",
+        "$0.75/$3.75"
+      ],
+      [
+        "GPT-6 Luna",
+        "openrouter/openai/gpt-6-luna",
+        "$0.10/$0.50"
+      ],
+      [
+        "Qwen 3.8 Flash",
+        "openrouter/qwen/qwen3.8-flash",
+        "$0.15/$0.47"
+      ],
+      [
+        "Gemini 3.5 Flash Lite",
+        "openrouter/google/gemini-3.5-flash-lite",
+        "$0.30/$2.50"
+      ],
+      [
+        "Claude Haiku 4.5",
+        "openrouter/anthropic/claude-haiku-4.5",
+        "$1/$5"
+      ],
+      [
+        "GLM 5.3 Flash",
+        "openrouter/z-ai/glm-5.3-flash",
+        "$0.15/$0.50"
+      ]
     ]
   },
   "anthropic": {
     "main": [
-      ["Claude Opus 4.8", "claude-opus-4-8", "$5/$25"],
-      ["Claude Opus 4.7", "claude-opus-4-7", "$5/$25"],
-      ["Claude Sonnet 4.6", "claude-sonnet-4-6", "$3/$15"],
-      ["Claude Opus 4.6", "claude-opus-4-6", "$5/$25"],
-      ["Claude Haiku 4.5", "claude-haiku-4-5", "$1/$5"]
+      [
+        "Claude Opus 5.5",
+        "claude-opus-5-5",
+        "$4/$20"
+      ],
+      [
+        "Claude Fable 5.1",
+        "claude-fable-5-1",
+        "$10/$50"
+      ],
+      [
+        "Claude Sonnet 5",
+        "claude-sonnet-5",
+        "$2/$10"
+      ]
     ],
     "aux": [
-      ["Claude Haiku 4.5", "claude-haiku-4-5", "$1/$5"],
-      ["Claude Sonnet 4.6", "claude-sonnet-4-6", "$3/$15"]
+      [
+        "Claude Sonnet 5",
+        "claude-sonnet-5",
+        "$2/$10"
+      ],
+      [
+        "Claude Haiku 4.5",
+        "claude-haiku-4-5",
+        "$1/$5"
+      ]
     ]
   },
   "openai": {
     "main": [
-      ["GPT-5.5", "gpt-5.5", "$5/$30"],
-      ["GPT-5.5 Pro", "gpt-5.5-pro", "$30/$180"],
-      ["GPT-5.4", "gpt-5.4", "$2.50/$15"],
-      ["GPT-5.4 Pro", "gpt-5.4-pro", "$5/$30"],
-      ["GPT-5.3 Codex", "gpt-5.3-codex", "$2/$12"],
-      ["GPT-5.4 Mini", "gpt-5.4-mini", "$0.75/$4.50"]
+      [
+        "GPT-6 Sol",
+        "gpt-6-sol",
+        "$2/$10"
+      ],
+      [
+        "GPT-6 Astra",
+        "gpt-6-astra",
+        "$10/$50"
+      ]
     ],
     "aux": [
-      ["GPT-5.4 Mini", "gpt-5.4-mini", "$0.75/$4.50"],
-      ["GPT-5.4 Nano", "gpt-5.4-nano", "$0.20/$1.25"],
-      ["GPT-4.1 Nano", "gpt-4.1-nano", "$0.10/$0.40"]
+      [
+        "GPT-6 Luna",
+        "gpt-6-luna",
+        "$0.10/$0.50"
+      ],
+      [
+        "GPT-6 Sol",
+        "gpt-6-sol",
+        "$2/$10"
+      ]
     ]
   },
   "opencode-go": {
     "main": [
-      ["Kimi K2.6", "opencode-go/kimi-k2.6", "$0.60/$2.80", "openai"],
-      ["Qwen3.7 Max", "opencode-go/qwen3.7-max", "$0.50/$2", "anthropic"],
-      ["DeepSeek V4 Pro", "opencode-go/deepseek-v4-pro", "$0.50/$2.20", "openai"],
-      ["GLM-5.1", "opencode-go/glm-5.1", "$0.50/$2", "openai"],
-      ["MiMo-V2.5-Pro", "opencode-go/mimo-v2.5-pro", "$0.40/$1.60", "openai"],
-      ["Qwen3.7 Plus", "opencode-go/qwen3.7-plus", "$0.26/$1.04", "anthropic"]
+      [
+        "Kimi K3",
+        "opencode-go/kimi-k3",
+        "$3/$15",
+        "openai"
+      ],
+      [
+        "Kimi K2.7 Code",
+        "opencode-go/kimi-k2.7-code",
+        "$0.95/$4",
+        "openai"
+      ],
+      [
+        "Qwen3.8 Max",
+        "opencode-go/qwen3.8-max",
+        "$2/$6",
+        "anthropic"
+      ],
+      [
+        "DeepSeek V4 Pro",
+        "opencode-go/deepseek-v4-pro",
+        "$0.66/$1.98",
+        "openai"
+      ],
+      [
+        "GLM-5.3",
+        "opencode-go/glm-5.3",
+        "$1.40/$4.40",
+        "openai"
+      ],
+      [
+        "MiMo-V2.6-Pro",
+        "opencode-go/mimo-v2.6-pro",
+        "$0.435/$0.87",
+        "openai"
+      ]
     ],
     "aux": [
-      ["Kimi K2.5", "opencode-go/kimi-k2.5", "$0.42/$2.20", "openai"],
-      ["GLM-5", "opencode-go/glm-5", "$0.30/$1.20", "openai"],
-      ["MiMo-V2.5", "opencode-go/mimo-v2.5", "$0.20/$0.80", "openai"],
-      ["DeepSeek V4 Flash", "opencode-go/deepseek-v4-flash", "$0.10/$0.45", "openai"],
-      ["Qwen3.6 Plus", "opencode-go/qwen3.6-plus", "$0.15/$0.60", "anthropic"],
-      ["MiniMax M3", "opencode-go/minimax-m3", "$0.20/$0.80", "anthropic"],
-      ["MiniMax M2.7", "opencode-go/minimax-m2.7", "$0.15/$0.60", "anthropic"],
-      ["MiniMax M2.5", "opencode-go/minimax-m2.5", "$0.10/$0.40", "anthropic"]
+      [
+        "GPT-6 Luna",
+        "opencode-go/gpt-6-luna",
+        "$0.10/$0.50",
+        "openai-responses"
+      ],
+      [
+        "GLM-5.3-Flash",
+        "opencode-go/glm-5.3-flash",
+        "$0.15/$0.50",
+        "openai"
+      ],
+      [
+        "Qwen3.8 Flash",
+        "opencode-go/qwen3.8-flash",
+        "$0.15/$0.47",
+        "anthropic"
+      ],
+      [
+        "DeepSeek V4.1 Flash",
+        "opencode-go/deepseek-v4.1-flash",
+        "$0.15/$0.60",
+        "openai"
+      ],
+      [
+        "MiMo-V2.6-Flash",
+        "opencode-go/mimo-v2.6-flash",
+        "$0.14/$0.28",
+        "openai"
+      ],
+      [
+        "MiniMax M3",
+        "opencode-go/minimax-m3",
+        "$0.30/$1.20",
+        "anthropic"
+      ]
     ]
   }
 }

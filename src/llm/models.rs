@@ -12,7 +12,7 @@ pub type ModelCatalog = BTreeMap<String, BTreeMap<String, Vec<ModelEntry>>>;
 /// `config/model_catalog.json`. Existing entries are 3-element arrays
 /// `[name, model_id, price]` (protocol defaults to `""`). New entries
 /// may include a 4th element `[name, model_id, price, protocol]` to
-/// declare which wire protocol the model uses ("openai" or "anthropic").
+/// declare which wire protocol the model uses ("openai", "openai-responses", or "anthropic").
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelEntry(pub String, pub String, pub String, pub String);
 
@@ -29,7 +29,7 @@ impl ModelEntry {
         &self.2
     }
 
-    /// Wire protocol for this model: `"openai"`, `"anthropic"`, or `""`
+    /// Wire protocol for this model: `"openai"`, `"openai-responses"`, `"anthropic"`, or `""`
     /// (use provider default). Only meaningful for multi-protocol providers
     /// like OpenCode Go; single-protocol providers always return `""`.
     pub fn protocol(&self) -> &str {
@@ -169,7 +169,7 @@ fn load_embedded_catalog() -> ModelCatalog {
 }
 
 /// Look up the wire protocol for a model id in the catalog. Returns `"openai"`,
-/// `"anthropic"`, or `""` (use provider default). Used by the router to select
+/// `"openai-responses"`, `"anthropic"`, or `""` (use provider default). Used by the router to select
 /// the correct genai adapter for multi-protocol providers like OpenCode Go.
 pub fn protocol_for_model(model_id: &str) -> &'static str {
     let model_id = model_id.trim();
@@ -243,6 +243,18 @@ mod tests {
                 .iter()
                 .any(|entry| entry.model_id().starts_with("openrouter/"))
         );
+        for groups in catalog.values() {
+            for entries in groups.values() {
+                for entry in entries {
+                    assert_eq!(
+                        context_limit_for_model(entry.model_id()),
+                        Some(128000),
+                        "{} is missing its compaction budget",
+                        entry.model_id()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -19,12 +19,13 @@ pub struct AnthropicStreamer {
 
 	captured_data: StreamerCapturedData,
 	in_progress_block: InProgressBlock,
+	pending_thinking: Vec<String>,
 }
 
 enum InProgressBlock {
 	Text,
 	ToolUse { id: String, name: String, input: String },
-	Thinking,
+	Thinking { block: Value },
 }
 
 impl AnthropicStreamer {
@@ -35,6 +36,7 @@ impl AnthropicStreamer {
 			options: StreamerOptions::new(model_iden, options_set),
 			captured_data: Default::default(),
 			in_progress_block: InProgressBlock::Text,
+			pending_thinking: Vec::new(),
 		}
 	}
 }
@@ -78,7 +80,11 @@ impl futures::Stream for AnthropicStreamer {
 
 							match data.x_get_str("/content_block/type") {
 								Ok("text") => self.in_progress_block = InProgressBlock::Text,
-								Ok("thinking") => self.in_progress_block = InProgressBlock::Thinking,
+								Ok("thinking" | "redacted_thinking") => {
+									self.in_progress_block = InProgressBlock::Thinking {
+										block: data.get("content_block").cloned().unwrap_or(Value::Null),
+									};
+								}
 								Ok("tool_use") => {
 									let id: String = data.x_take("/content_block/id")?;
 									let name: String = data.x_take("/content_block/name")?;
@@ -146,8 +152,10 @@ impl futures::Stream for AnthropicStreamer {
 
 									return Poll::Ready(Some(Ok(InterStreamEvent::ToolCallChunk(tc))));
 								}
-								InProgressBlock::Thinking => {
+								InProgressBlock::Thinking { block } => {
 									if let Ok(thinking) = data.x_take::<String>("/delta/thinking") {
+										let existing = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
+										block["thinking"] = Value::String(format!("{existing}{thinking}"));
 										// Add to the captured_thinking if chat options say so
 										if self.options.capture_reasoning_content {
 											match self.captured_data.reasoning_content {
@@ -158,6 +166,7 @@ impl futures::Stream for AnthropicStreamer {
 
 										return Poll::Ready(Some(Ok(InterStreamEvent::ReasoningChunk(thinking))));
 									} else if let Ok(signature) = data.x_take::<String>("/delta/signature") {
+										block["signature"] = Value::String(signature.clone());
 										return Poll::Ready(Some(Ok(InterStreamEvent::ThoughtSignatureChunk(
 											signature,
 										))));
@@ -171,8 +180,11 @@ impl futures::Stream for AnthropicStreamer {
 								}
 							}
 						}
-						"content_block_stop" => {
+							"content_block_stop" => {
 							match std::mem::replace(&mut self.in_progress_block, InProgressBlock::Text) {
+								InProgressBlock::Thinking { block } => {
+									self.pending_thinking.push(format!("anthropic-thinking:{block}"));
+								}
 								InProgressBlock::ToolUse { id, name, input } if self.options.capture_tool_calls => {
 									// ToolCallChunks were already emitted incrementally
 									// during content_block_start and content_block_delta.
@@ -187,7 +199,7 @@ impl futures::Stream for AnthropicStreamer {
 										call_id: id,
 										fn_name: name,
 										fn_arguments,
-										thought_signatures: None,
+										thought_signatures: (!self.pending_thinking.is_empty()).then(|| std::mem::take(&mut self.pending_thinking)),
 									};
 
 									match self.captured_data.tool_calls {

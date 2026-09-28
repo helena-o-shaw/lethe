@@ -123,14 +123,14 @@ mod tests {
 
     #[test]
     fn claude_family_gets_cache_markers() {
-        let dialect = dialect_for_model("claude-opus-4-7");
+        let dialect = dialect_for_model("claude-opus-5-5");
         assert!(dialect.cache_marker_for_stable().is_some());
         assert!(dialect.cache_marker_for_volatile().is_some());
     }
 
     #[test]
     fn gpt_family_uses_default_dialect() {
-        let dialect = dialect_for_model("gpt-5");
+        let dialect = dialect_for_model("gpt-6-sol");
         assert!(dialect.cache_marker_for_stable().is_none());
     }
 
@@ -140,9 +140,9 @@ mod tests {
         // vendor accepting the 1h TTL. Every model id here is one we ship in
         // config/model_context_limits.json.
         for model in [
-            "openrouter/anthropic/claude-opus-4.7",
-            "openrouter/anthropic/claude-opus-4.6",
-            "openrouter/anthropic/claude-sonnet-4.6",
+            "openrouter/anthropic/claude-opus-5.5",
+            "openrouter/anthropic/claude-fable-5.1",
+            "openrouter/anthropic/claude-sonnet-5",
             "openrouter/anthropic/claude-haiku-4.5",
         ] {
             let dialect = dialect_for_model(model);
@@ -164,9 +164,9 @@ mod tests {
         // Both need explicit markers, but 1h TTL is Anthropic-only.
         for model in [
             "openrouter/google/gemini-3.1-pro-preview",
-            "openrouter/google/gemini-3-flash-preview",
-            "openrouter/qwen/qwen3.5-plus-02-15",
-            "openrouter/qwen/qwen3.5-flash-02-23",
+            "openrouter/google/gemini-3.8-flash",
+            "openrouter/qwen/qwen3.8-max-0902",
+            "openrouter/qwen/qwen3.8-flash",
         ] {
             let dialect = dialect_for_model(model);
             assert_eq!(
@@ -184,11 +184,10 @@ mod tests {
         // bookkeeping. Z.AI (GLM), Moonshot/Kimi, Grok and OpenAI are all
         // documented as automatic.
         for model in [
-            "openrouter/moonshotai/kimi-k2.6",
-            "openrouter/z-ai/glm-5.1",
-            "openrouter/x-ai/grok-4.20-beta",
-            "openrouter/openai/gpt-5.4",
-            "openrouter/xiaomi/mimo-v2-flash",
+            "openrouter/moonshotai/kimi-k3",
+            "openrouter/z-ai/glm-5.3",
+            "openrouter/x-ai/grok-4.7",
+            "openrouter/openai/gpt-6-sol",
         ] {
             let dialect = dialect_for_model(model);
             assert!(
@@ -200,7 +199,7 @@ mod tests {
 
     #[test]
     fn opencode_go_anthropic_protocol_gets_claude_dialect() {
-        let dialect = dialect_for_model("opencode-go/qwen3.7-max");
+        let dialect = dialect_for_model("opencode-go/qwen3.8-max");
         assert!(
             dialect.cache_marker_for_stable().is_some(),
             "opencode-go Anthropic-protocol model should get ClaudeDialect with cache markers"
@@ -209,7 +208,7 @@ mod tests {
 
     #[test]
     fn opencode_go_openai_protocol_uses_default_dialect() {
-        let dialect = dialect_for_model("opencode-go/kimi-k2.6");
+        let dialect = dialect_for_model("opencode-go/kimi-k3");
         assert!(
             dialect.cache_marker_for_stable().is_none(),
             "opencode-go OpenAI-protocol model should use DefaultDialect (no cache markers)"
