@@ -19,6 +19,7 @@ name = "lethe"
 path = "src/main.rs"
 
 [dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
 aes-gcm = "0.10"
 anyhow = "1.0"
 async-stream = "0.3"
@@ -96,3 +97,6 @@ debug = false
 # See vendor/genai/LETHE_FORK.md.
 [patch.crates-io]
 genai = { path = "vendor/genai" }
+
+[build-dependencies]
+openssl = { version = "0.10", features = ["vendored"] }

@@ -122,7 +122,7 @@ pub(crate) async fn check() -> Result<()> {
     let store = prompt_store(&settings);
     let prompt = store.load("agent_instructions", "");
 
-    println!("Lethe Rust runtime {}", env!("CARGO_PKG_VERSION"));
+    println!("Lenna Rust runtime {}", env!("CARGO_PKG_VERSION"));
     println!("  mode: {:?}", settings.mode);
     println!("  home: {}", settings.paths.lethe_home.display());
     println!("  workspace: {}", settings.paths.workspace_dir.display());
