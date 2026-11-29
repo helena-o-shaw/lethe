@@ -202,7 +202,7 @@ src/
 
 ## 10. Observations worth knowing before you change things
 
-- **The README's module table is stale.** It points at `src/hippocampus.rs`, `src/notification.rs`, `src/heartbeat.rs`, `src/runtime.rs`, `src/telegram.rs`, `src/api.rs`, `src/conversation.rs`. Those are now `src/memory/recall.rs`, `src/actor/notification.rs`, `src/scheduler/heartbeat.rs`, `src/actor/runtime.rs`, `src/interfaces/telegram.rs`, `src/interfaces/api.rs`, `src/conversation/manager.rs`. Anyone following the docs into the tree loses ten minutes.
+- **The README's module table had gone stale.** It pointed at `src/hippocampus.rs`, `src/notification.rs`, `src/heartbeat.rs`, `src/runtime.rs`, `src/telegram.rs`, `src/api.rs` and `src/conversation.rs`; those now live at `src/memory/recall.rs`, `src/actor/notification.rs`, `src/scheduler/heartbeat.rs`, `src/actor/runtime.rs`, `src/interfaces/telegram.rs`, `src/interfaces/api.rs` and `src/conversation/` respectively. Fixed separately in the README file-locations PR.
 - **No CI beyond release workflows.** There is no fmt/clippy/test job on push, which is why invariants like "transports don't think" survive only as comments.
 - **Trait-based memory backends** are the cleanest extension seam in the codebase; the sqlite/postgres split proves it works.
 - **The actor runtime is Kameo-based and single-process.** Any multi-process or multi-machine design has to confront the fact that `ActorRegistry` is in-memory state with SQLite write-through, not a distributed system.
