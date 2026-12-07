@@ -85,14 +85,16 @@ Core runtime pieces:
 
 | Area | Rust modules | Responsibility |
 |------|--------------|----------------|
-| Agent/cortex | `src/agent.rs` | Prompt assembly, LLM calls, tool loop, and actor turn execution. |
+| Agent/cortex | `src/agent.rs`, `src/agent/` | Prompt assembly, LLM calls, tool loop (`tool_loop.rs`), turn summarisation, and actor turn execution. |
 | LLM routing | `src/llm/` | `genai` client, OAuth (ChatGPT Plus/Pro, Claude Pro/Max) and API-key auth, per-model prompt-cache dialects, OpenRouter prompt-cache forwarding via vendored genai patch, model metadata. |
-| Memory | `src/memory/` | Markdown memory blocks, SQLite-vec recall tables (`memory`, `message_history`, plus their `*_vec` virtual siblings), SQLite todos. |
-| Recall | `src/hippocampus.rs` | Hybrid lexical/vector recall over notes, archival memories, and conversation history. |
+| Memory | `src/memory/`, `src/todos.rs` | Markdown memory blocks, SQLite-vec recall tables (`memory`, `message_history`, plus their `*_vec` virtual siblings), notes, archival memories, SQLite todos. |
+| Recall | `src/memory/recall.rs`, `src/memory/search.rs` | Hybrid lexical/vector recall over notes, archival memories, and conversation history. |
 | Actors | `src/actor.rs`, `src/actor/` | Resident Kameo actors, supervisor-owned state, mailbox/event routing, autonomous subagent wakeups, persistent DMN, SQLite-backed actor snapshots that survive restarts. |
-| Notifications | `src/notification.rs`, `src/heartbeat.rs`, `src/runtime.rs` | Background candidate gating and proactive output limits. |
-| Transports | `src/telegram.rs`, `src/api.rs`, `src/conversation.rs` | Telegram polling, HTTP/SSE API, debounce/cancel handling. |
-| Tools | `src/tools/` | Filesystem, shell, PTY terminal, browser, image, web, memory, notes, todos, actors, transport tools. |
+| Scheduler | `src/scheduler/` | Brainstem heartbeat and proactive emissions, curator hygiene passes, default-mode background reflection. |
+| Notifications | `src/actor/notification.rs` | Background candidate gating and proactive output limits. |
+| Transports | `src/interfaces/`, `src/conversation/` | Telegram polling and formatting, HTTP/SSE API, browser stream, debounce/cancel handling, transcription. |
+| Tools | `src/tools/`, `src/tools/registry/` | Filesystem, shell, PTY terminal, browser, image, web, research, knowledge graph, memory, notes, todos, actors, hosted plugins, transport tools. |
+| Identity | `src/agent_id/` | Self-hosted agent identity: key material, signed secure prompts, CLI wiring. |
 
 ## Build
 
