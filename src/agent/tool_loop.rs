@@ -121,9 +121,9 @@ fn clamp_chat_request_to_budget(
     request: &mut genai::chat::ChatRequest,
     current_user_index: &mut usize,
     max_total_chars: usize,
-) -> usize {
+) -> anyhow::Result<usize> {
     if max_total_chars == 0 {
-        return 0;
+        return Ok(0);
     }
     let tool_chars = request
         .tools
@@ -134,41 +134,57 @@ fn clamp_chat_request_to_budget(
     let total = |messages: &[ChatMessage]| messages.iter().map(ChatMessage::size).sum::<usize>();
     let mut dropped = 0;
 
-    // Completed exchanges appended after the current user request are the most
-    // disposable and are usually the source of runaway form/research turns.
-    while total(&request.messages) > message_budget
-        && *current_user_index + 3 < request.messages.len()
-    {
-        request.messages.remove(*current_user_index + 1);
-        dropped += 1;
-        while *current_user_index + 1 < request.messages.len().saturating_sub(1)
-            && request.messages[*current_user_index + 1].role == ChatRole::Tool
-        {
-            request.messages.remove(*current_user_index + 1);
-            dropped += 1;
+    // Remove only a complete exchange, bounded by the next assistant message.
+    // A parallel call batch has one assistant followed by several Tool messages;
+    // the final result is *not* a safe boundary.
+    while total(&request.messages) > message_budget {
+        let start = *current_user_index + 1;
+        if start >= request.messages.len() {
+            break;
         }
+        let Some(end) = (start + 1..request.messages.len())
+            .find(|&i| request.messages[i].role == ChatRole::Assistant)
+        else {
+            break;
+        };
+        dropped += end - start;
+        request.messages.drain(start..end);
     }
 
-    // If schemas themselves grew enough to squeeze the initial prompt, prune
-    // oldest non-system history but never the current user message.
+    // Prune pre-turn history in complete user/assistant cycles; never leave
+    // tool results whose call-bearing assistant has been removed.
     let history_start = request
         .messages
         .iter()
-        .position(|message| message.role != ChatRole::System)
+        .position(|m| m.role != ChatRole::System)
         .unwrap_or(request.messages.len());
     while total(&request.messages) > message_budget && history_start < *current_user_index {
-        request.messages.remove(history_start);
-        *current_user_index = current_user_index.saturating_sub(1);
-        dropped += 1;
-        while history_start < *current_user_index
-            && request.messages[history_start].role == ChatRole::Tool
-        {
-            request.messages.remove(history_start);
-            *current_user_index = current_user_index.saturating_sub(1);
-            dropped += 1;
+        let end = (history_start + 1..=*current_user_index)
+            .find(|&i| is_real_user_message(&request.messages[i]))
+            .unwrap_or(*current_user_index);
+        if end == history_start {
+            break;
         }
+        dropped += end - history_start;
+        request.messages.drain(history_start..end);
+        *current_user_index -= end - history_start;
     }
-    dropped
+    let message_chars = total(&request.messages);
+    if message_chars > message_budget {
+        return Err(anyhow!(
+            "tool-loop context exceeds budget: messages={message_chars} chars, tools={tool_chars} chars, limit={max_total_chars} chars (retained messages and schemas)"
+        ));
+    }
+    Ok(dropped)
+}
+
+const TOOL_IMAGE_MARKER: &str = "lethe_tool_image_view";
+
+fn is_real_user_message(message: &ChatMessage) -> bool {
+    message.role == ChatRole::User
+        && !message.content.clone().into_parts().iter().any(|part| {
+            matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(TOOL_IMAGE_MARKER))
+        })
 }
 
 /// Transient failures — the kind that often succeed on a later attempt
@@ -610,7 +626,8 @@ pub(super) async fn complete_turn_with_tools_config_shared(
             .saturating_sub(context.settings.llm.llm_max_output as u64)
             .saturating_mul(4) as usize;
         let dropped =
-            clamp_chat_request_to_budget(&mut request, &mut current_user_index, max_total_chars);
+            clamp_chat_request_to_budget(&mut request, &mut current_user_index, max_total_chars)
+                .map_err(AgentError::Llm)?;
         if dropped > 0 {
             tracing::warn!(iteration, dropped, model = %model_id, "trimmed tool-loop context to budget");
         }
@@ -1179,6 +1196,10 @@ pub(super) fn image_view_message(image: ImageView) -> ChatMessage {
             image.attachment.base64_content,
             image.attachment.name,
         ),
+        ContentPart::Custom(genai::chat::CustomPart {
+            model_iden: None,
+            data: json!({"type": TOOL_IMAGE_MARKER}),
+        }),
     ]))
 }
 
@@ -1300,6 +1321,109 @@ mod tests {
     }
 
     #[test]
+    fn tool_loop_budget_preserves_latest_parallel_exchange() {
+        let calls = ["A", "B", "C"]
+            .into_iter()
+            .map(|id| ToolCall {
+                call_id: id.to_string(),
+                fn_name: "lookup".to_string(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            })
+            .collect();
+        let mut messages = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("current request"),
+            assistant_tool_message(String::new(), calls),
+        ];
+        for id in ["A", "B", "C"] {
+            messages.push(ChatMessage::from(ToolResponse::new(id, "x".repeat(200))));
+        }
+        let mut request = genai::chat::ChatRequest::new(messages);
+        let mut current_user_index = 1;
+        let error =
+            clamp_chat_request_to_budget(&mut request, &mut current_user_index, 100).unwrap_err();
+        assert!(error.to_string().contains("budget"));
+        assert_eq!(request.messages.len(), 6);
+        assert_eq!(request.messages[2].role, ChatRole::Assistant);
+    }
+
+    #[test]
+    fn tool_loop_budget_drops_older_complete_exchange_and_preturn_history() {
+        let exchange = |id: &str, size: usize| {
+            vec![
+                assistant_tool_message(
+                    "checking".into(),
+                    vec![ToolCall {
+                        call_id: id.into(),
+                        fn_name: "lookup".into(),
+                        fn_arguments: json!({}),
+                        thought_signatures: None,
+                    }],
+                ),
+                ChatMessage::from(ToolResponse::new(id, "x".repeat(size))),
+            ]
+        };
+        let mut messages = vec![ChatMessage::system("system"), ChatMessage::user("old")];
+        messages.extend(exchange("old-call", 300));
+        messages.push(ChatMessage::user("current"));
+        messages.extend(exchange("A", 20));
+        messages.extend(exchange("B", 20));
+        let mut request = genai::chat::ChatRequest::new(messages);
+        let mut current = 4;
+        clamp_chat_request_to_budget(&mut request, &mut current, 180).unwrap();
+        assert_eq!(request.messages[0].role, ChatRole::System);
+        assert_eq!(request.messages[current].role, ChatRole::User);
+        let ids: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(|m| m.content.clone().into_parts())
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(format!("call:{}", call.call_id)),
+                ContentPart::ToolResponse(result) => Some(format!("result:{}", result.call_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["call:B", "result:B"]);
+    }
+
+    #[test]
+    fn tool_loop_budget_keeps_tool_image_with_its_exchange() {
+        let mut messages = vec![ChatMessage::user("old")];
+        messages.push(assistant_tool_message(
+            "".into(),
+            vec![ToolCall {
+                call_id: "old-call".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            }],
+        ));
+        messages.push(ChatMessage::from(ToolResponse::new(
+            "old-call",
+            "x".repeat(200),
+        )));
+        messages.push(image_view_message(ImageView {
+            path: "chart.png".into(),
+            attachment: LlmAttachment {
+                content_type: "image/png".into(),
+                base64_content: "aGVsbG8=".into(),
+                name: None,
+            },
+        }));
+        messages.push(ChatMessage::user("current"));
+        let mut request = genai::chat::ChatRequest::new(messages);
+        let mut current = 4;
+        clamp_chat_request_to_budget(&mut request, &mut current, 100).unwrap();
+        assert_eq!(current, 0);
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(
+            request.messages[0].content.clone().into_texts(),
+            vec!["current"]
+        );
+    }
+
+    #[test]
     fn tool_loop_budget_counts_schemas_and_drops_old_exchanges() {
         let mut request = genai::chat::ChatRequest::new(vec![
             ChatMessage::system("system"),
@@ -1315,7 +1439,8 @@ mod tests {
             genai::chat::Tool::new("large_tool").with_description("x".repeat(80)),
         ]);
         let mut current_user_index = 1;
-        let dropped = clamp_chat_request_to_budget(&mut request, &mut current_user_index, 125);
+        let dropped =
+            clamp_chat_request_to_budget(&mut request, &mut current_user_index, 125).unwrap();
         assert!(dropped >= 2, "old assistant/tool pair should be removed");
         assert_eq!(request.messages[0].role, ChatRole::System);
         assert_eq!(request.messages[current_user_index].role, ChatRole::User);
