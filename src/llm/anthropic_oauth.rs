@@ -244,12 +244,7 @@ fn unix_now_seconds() -> f64 {
 
 fn truncate_err(text: &str) -> String {
     const MAX: usize = 500;
-    let text = text.trim();
-    if text.len() <= MAX {
-        text.to_string()
-    } else {
-        format!("{}...", &text[..MAX])
-    }
+    crate::llm::truncate::truncate_bytes_with_ellipsis(text, MAX)
 }
 
 // The .env-rewriting bookend lives in `crate::llm::oauth_env` so the

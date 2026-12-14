@@ -1552,11 +1552,7 @@ fn retry_after_from_headers(headers: &HeaderMap) -> Duration {
 
 fn truncate_error(text: &str) -> String {
     const MAX: usize = 500;
-    let text = text.trim();
-    if text.len() <= MAX {
-        return text.to_string();
-    }
-    format!("{}...", &text[..MAX])
+    crate::llm::truncate::truncate_bytes_with_ellipsis(text, MAX)
 }
 
 fn anthropic_request_body(model: &str, request: ChatRequest, options: &ChatOptions) -> Value {
