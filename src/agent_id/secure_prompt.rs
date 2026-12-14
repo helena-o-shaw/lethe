@@ -252,6 +252,19 @@ async fn handle_conn(hub: SecurePromptHub, stream: UnixStream) -> std::io::Resul
     };
     if !authorized {
         write_http(&mut write_half, 403, &json!({ "error": "forbidden" })).await?;
+        // Drain the request before dropping it. Closing a socket that still has
+        // unread bytes queued makes the kernel send RST instead of FIN, and an
+        // RST can discard the 403 that was just written — so the client sees a
+        // connection reset instead of its refusal, which is both a poor error
+        // and unfixable from the client side. The refusal itself is decided
+        // above, on peer credentials; this read is bounded and its contents are
+        // discarded.
+        let mut drain = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_half.read_to_end(&mut drain),
+        )
+        .await;
         return Ok(());
     }
 
