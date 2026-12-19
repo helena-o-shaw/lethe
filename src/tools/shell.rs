@@ -5,7 +5,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -333,15 +334,21 @@ impl ShellTools {
         // Whether the command exited or timed out, tear down the WHOLE process
         // group before reading the pipes. This closes the stdout/stderr write
         // ends that any backgrounded child (e.g. `gh auth login &`) is holding
-        // open — otherwise join_reader() below would block forever waiting for an
-        // EOF that never comes (the foreground-hang bug). It also enforces the
-        // timeout on stragglers. To intentionally keep a process running past the
-        // call, use run_in_background (or `setsid` to leave the group).
+        // open — otherwise collecting the output would wait for an EOF that never
+        // comes (the foreground-hang bug). It also enforces the timeout on
+        // stragglers. To intentionally keep a process running past the call, use
+        // run_in_background (or `setsid` to leave the group).
+        //
+        // The kill is best-effort, and on its own it is not enough: it depends on
+        // the child having reached `setpgid` and on `/bin/kill` resolving, and if
+        // it fails nothing else bounds the wait. `collect_output` therefore gives
+        // up after PIPE_DRAIN_GRACE and returns what arrived, so the call returns
+        // at the deadline either way.
         kill_process_group(pid);
         let _ = child.wait();
 
-        let stdout = join_reader(stdout);
-        let stderr = join_reader(stderr);
+        let stdout = collect_output(stdout);
+        let stderr = collect_output(stderr);
         let mut parts = Vec::new();
         if !stdout.is_empty() {
             parts.push(stdout);
@@ -637,23 +644,67 @@ fn truncate_output(output: &str) -> String {
     format!("{}\n\n{notice}", result.content)
 }
 
-fn read_pipe<R>(pipe: R) -> thread::JoinHandle<Vec<String>>
+/// Drains a pipe on its own thread and hands each line back as it arrives.
+///
+/// A `JoinHandle` would be the obvious return type and is what this used
+/// before, but joining is only safe if the write end is guaranteed closed,
+/// which is exactly what cannot be guaranteed: a command that leaves a child
+/// behind (`sleep 30 &`) keeps the pipe open after the shell itself exits, and
+/// if the kill misses it the join blocks until that child dies on its own.
+///
+/// Lines are sent one at a time rather than collected and sent at EOF, because
+/// EOF is the thing that may never arrive. Buffering to the end would throw
+/// away output the command had already produced in exactly the case this
+/// exists to handle — `echo hi; sleep 30 &` would return nothing at all.
+///
+/// The thread is detached on purpose. It owns the pipe, so it ends when the
+/// last writer closes it, whether or not anybody is still listening; sending
+/// then fails harmlessly.
+fn read_pipe<R>(pipe: R) -> Receiver<String>
 where
     R: std::io::Read + Send + 'static,
 {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        BufReader::new(pipe)
-            .lines()
-            .map_while(Result::ok)
-            .collect::<Vec<_>>()
-    })
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
-fn join_reader(handle: Option<thread::JoinHandle<Vec<String>>>) -> String {
-    handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
-        .join("\n")
+/// How long to wait for a pipe to reach EOF once the process itself is gone.
+///
+/// Output is already buffered in the kernel by that point, so a live reader
+/// returns far sooner; the wait only elapses when a backgrounded child is
+/// holding the write end open, and then returning the output collected so far
+/// is right: the command the user asked about has finished.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// Collects what a pipe reader has produced, giving up PIPE_DRAIN_GRACE after
+/// the process is gone rather than waiting for an EOF that may never come.
+///
+/// Lines already queued are taken first and without delay; the grace period
+/// only bounds the wait for more. Disconnection means EOF and ends the wait
+/// early, so the ordinary case costs nothing.
+fn collect_output(rx: Option<Receiver<String>>) -> String {
+    let Some(rx) = rx else {
+        return String::new();
+    };
+    let deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let mut lines = Vec::new();
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(line) => lines.push(line),
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    lines.join("\n")
 }
 
 fn spawn_pipe_collector<R>(pipe: R, process: SharedProcess, stderr: bool)
