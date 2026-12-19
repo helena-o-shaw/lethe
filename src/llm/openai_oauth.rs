@@ -60,7 +60,9 @@ const JWT_ACCOUNT_PATH: &str = "https://api.openai.com/auth";
 pub struct OpenAiOAuthClient {
     http: reqwest::Client,
     token_file: PathBuf,
+    token_url: String,
     tokens: Arc<Mutex<OpenAiOAuthTokens>>,
+    refresh_lock: Arc<Mutex<()>>,
     request_gate: Arc<Semaphore>,
     rate_limit_until: Arc<Mutex<Option<Instant>>>,
 }
@@ -118,7 +120,9 @@ impl OpenAiOAuthClient {
                 .timeout(Duration::from_secs(600))
                 .build()
                 .ok()?,
+            refresh_lock: crate::llm::token_file::refresh_lock_for(&token_file),
             token_file,
+            token_url: OPENAI_OAUTH_TOKEN_URL.to_string(),
             tokens: Arc::new(Mutex::new(tokens)),
             request_gate: Arc::new(Semaphore::new(oauth_max_concurrency())),
             rate_limit_until: Arc::new(Mutex::new(None)),
@@ -410,14 +414,51 @@ impl OpenAiOAuthClient {
     }
 
     async fn ensure_access(&self) -> Result<(), OpenAiOAuthError> {
-        let refresh_token = {
+        {
             let tokens = self.tokens.lock().await;
             if tokens.env_access_token || !tokens.needs_refresh() {
                 return Ok(());
             }
+        }
+
+        // Lock order (never reversed):
+        // 1. per-token-file async refresh lock (single-flight in this process)
+        // 2. sidecar file lock (single-flight across processes)
+        // 3. token-state mutex, only for short reads/writes with no await
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        {
+            let tokens = self.tokens.lock().await;
+            if tokens.env_access_token || !tokens.needs_refresh() {
+                return Ok(());
+            }
+        }
+
+        let _file_lock = crate::llm::token_file::lock_token_file(&self.token_file).await?;
+
+        // Another process may have refreshed while we waited for the file
+        // lock. Re-read the token file and skip HTTP if the stored token is
+        // already fresh.
+        let disk_tokens = match read_openai_oauth_tokens(&self.token_file) {
+            Some(disk_tokens) if disk_tokens.is_fresh() => {
+                let mut tokens = self.tokens.lock().await;
+                *tokens = disk_tokens;
+                return Ok(());
+            }
+            other => other,
+        };
+        let disk_refresh_token = disk_tokens
+            .as_ref()
+            .and_then(|tokens| tokens.refresh_token.clone())
+            .filter(|token| !token.trim().is_empty());
+        let disk_account_id = disk_tokens.and_then(|tokens| tokens.account_id);
+        let memory_refresh_token = {
+            let tokens = self.tokens.lock().await;
             tokens.refresh_token.clone()
         };
-        let Some(refresh_token) = refresh_token else {
+        let Some(refresh_token) =
+            disk_refresh_token.or(memory_refresh_token.filter(|token| !token.trim().is_empty()))
+        else {
             return Ok(());
         };
 
@@ -428,7 +469,7 @@ impl OpenAiOAuthClient {
         ];
         let response = self
             .http
-            .post(OPENAI_OAUTH_TOKEN_URL)
+            .post(&self.token_url)
             .header("content-type", "application/x-www-form-urlencoded")
             .form(&form)
             .send()
@@ -460,9 +501,10 @@ impl OpenAiOAuthClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("OpenAI OAuth refresh response is missing access_token"))?
             .to_string();
-        let refresh_token = data
+        let new_refresh_token = data
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_string);
         let expires_in = data
             .get("expires_in")
@@ -470,19 +512,21 @@ impl OpenAiOAuthClient {
             .unwrap_or(3600.0);
         let new_account_id = extract_account_id_from_token_payload(&data);
 
-        let snapshot = {
-            let mut tokens = self.tokens.lock().await;
-            tokens.access_token = Some(access_token);
-            if let Some(refresh_token) = refresh_token {
-                tokens.refresh_token = Some(refresh_token);
-            }
-            tokens.expires_at = Some(unix_now_seconds() + expires_in);
-            if let Some(account_id) = new_account_id {
-                tokens.account_id = Some(account_id);
-            }
+        let mut snapshot = {
+            let tokens = self.tokens.lock().await;
             tokens.clone()
         };
+        snapshot.access_token = Some(access_token);
+        snapshot.refresh_token = Some(new_refresh_token.unwrap_or(refresh_token));
+        snapshot.expires_at = Some(unix_now_seconds() + expires_in);
+        if let Some(account_id) = new_account_id.or(disk_account_id) {
+            snapshot.account_id = Some(account_id);
+        }
         write_openai_oauth_tokens(&self.token_file, &snapshot)?;
+        {
+            let mut tokens = self.tokens.lock().await;
+            *tokens = snapshot;
+        }
         Ok(())
     }
 
@@ -503,6 +547,15 @@ impl OpenAiOAuthClient {
 }
 
 impl OpenAiOAuthTokens {
+    fn is_fresh(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty())
+            && self
+                .expires_at
+                .is_some_and(|expires_at| expires_at > unix_now_seconds() + 60.0)
+    }
+
     fn needs_refresh(&self) -> bool {
         let Some(refresh_token) = &self.refresh_token else {
             return false;
@@ -1956,5 +2009,163 @@ mod tests {
             openai_token_dir_entries(tmp.path()),
             vec!["openai_oauth_tokens.json"]
         );
+    }
+
+    fn expired_openai_tokens(access_token: &str, refresh_token: &str) -> OpenAiOAuthTokens {
+        OpenAiOAuthTokens {
+            access_token: Some(access_token.to_string()),
+            refresh_token: Some(refresh_token.to_string()),
+            expires_at: Some(unix_now_seconds() - 120.0),
+            account_id: Some("acct".to_string()),
+            env_access_token: false,
+        }
+    }
+
+    fn refresh_test_client(path: &Path, token_url: &str) -> OpenAiOAuthClient {
+        OpenAiOAuthClient {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            token_file: path.to_path_buf(),
+            token_url: token_url.to_string(),
+            tokens: Arc::new(Mutex::new(expired_openai_tokens("old-at", "old-rt"))),
+            refresh_lock: crate::llm::token_file::refresh_lock_for(path),
+            request_gate: Arc::new(Semaphore::new(4)),
+            rate_limit_until: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_openai_refreshes_single_flight_and_rotate_refresh_token() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(150)),
+        ])
+        .await;
+
+        let first = refresh_test_client(&path, &server.url);
+        let second = refresh_test_client(&path, &server.url);
+        let (first_result, second_result) =
+            tokio::join!(first.ensure_access(), second.ensure_access());
+        first_result.unwrap();
+        second_result.unwrap();
+
+        assert_eq!(server.request_count(), 1);
+        let request = server.requests().remove(0);
+        assert!(request.contains("refresh_token=old-rt"));
+
+        for client in [&first, &second] {
+            let state = client.tokens.lock().await;
+            assert_eq!(state.access_token.as_deref(), Some("new-at"));
+            assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        }
+        let on_disk = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
+
+        first.ensure_access().await.unwrap();
+        second.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_refresh_waits_for_file_lock_and_reads_fresh_token_from_disk() {
+        use crate::llm::token_file::test_support::MockServer;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(Vec::new()).await;
+        let client = refresh_test_client(&path, &server.url);
+        let probe = client.clone();
+        let file_lock = crate::llm::token_file::lock_token_file(&path)
+            .await
+            .unwrap();
+        let mut task = tokio::spawn(async move {
+            client
+                .ensure_access()
+                .await
+                .map_err(|error| error.to_string())
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "refresh must wait for the file lock");
+        assert_eq!(server.request_count(), 0);
+
+        let fresh = OpenAiOAuthTokens {
+            access_token: Some("external-at".to_string()),
+            refresh_token: Some("external-rt".to_string()),
+            expires_at: Some(unix_now_seconds() + 3600.0),
+            account_id: Some("external-acct".to_string()),
+            env_access_token: false,
+        };
+        write_openai_oauth_tokens(&path, &fresh).unwrap();
+        drop(file_lock);
+
+        let joined = tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .expect("refresh should finish after the file lock is released");
+        joined
+            .expect("refresh task panicked")
+            .expect("refresh should reuse the fresh token from disk");
+
+        assert_eq!(server.request_count(), 0);
+        let state = probe.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("external-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("external-rt"));
+        assert_eq!(state.account_id.as_deref(), Some("external-acct"));
+        let on_disk = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("external-at"));
+    }
+
+    #[tokio::test]
+    async fn openai_refresh_failure_releases_locks_and_allows_retry() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &expired_openai_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(500, json!({"error": "temporary failure"})),
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "retry-at",
+                    "refresh_token": "retry-rt",
+                    "expires_in": 3600
+                }),
+            ),
+        ])
+        .await;
+        let client = refresh_test_client(&path, &server.url);
+
+        let error = client
+            .ensure_access()
+            .await
+            .expect_err("HTTP failure must fail the refresh");
+        assert!(!error.to_string().contains("old-rt"));
+        assert_eq!(server.request_count(), 1);
+        let unchanged = read_openai_oauth_tokens(&path).unwrap();
+        assert_eq!(unchanged.access_token.as_deref(), Some("old-at"));
+        assert_eq!(unchanged.refresh_token.as_deref(), Some("old-rt"));
+
+        client.ensure_access().await.unwrap();
+        assert_eq!(server.request_count(), 2);
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("retry-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("retry-rt"));
     }
 }
