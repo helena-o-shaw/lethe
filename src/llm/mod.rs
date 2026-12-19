@@ -7,6 +7,7 @@ pub mod openai_oauth;
 pub mod prompt_builder;
 pub mod prompts;
 pub mod response_format;
+pub mod token_file;
 pub mod truncate;
 
 pub use client::*;

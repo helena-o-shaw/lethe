@@ -1509,21 +1509,8 @@ fn read_anthropic_oauth_tokens(path: &Path) -> Option<AnthropicOAuthTokens> {
 }
 
 fn write_anthropic_oauth_tokens(path: &Path, tokens: &AnthropicOAuthTokens) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        bail!(
-            "Anthropic OAuth token path has no parent: {}",
-            path.display()
-        );
-    };
-    fs::create_dir_all(parent)?;
     let text = serde_json::to_string_pretty(tokens)?;
-    fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::llm::token_file::write_private_atomic(path, text.as_bytes())
 }
 
 fn oauth_max_concurrency() -> usize {
@@ -2985,5 +2972,127 @@ mod tests {
             temperature_millidegrees: 500,
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
+    }
+
+    fn sample_anthropic_tokens(access_token: &str) -> AnthropicOAuthTokens {
+        AnthropicOAuthTokens {
+            access_token: Some(access_token.to_string()),
+            refresh_token: Some("rt".to_string()),
+            expires_at: Some(1_700_000_000.0),
+            env_access_token: false,
+        }
+    }
+
+    fn anthropic_token_dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn anthropic_token_file_replaces_existing_file_and_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        fs::write(&path, "{\"access_token\":\"old\"}").unwrap();
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("new-access")).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["access_token"], json!("new-access"));
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anthropic_token_file_is_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("secret")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("secret-2")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn anthropic_token_file_preserves_old_file_and_cleans_temp_on_pre_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("old-token")).unwrap();
+        let old_raw = fs::read_to_string(&path).unwrap();
+
+        crate::llm::token_file::fail_next_write_before_rename();
+        let error = write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("new-token"))
+            .expect_err("pre-rename failure must surface as an error");
+        assert!(!error.to_string().contains("new-token"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), old_raw);
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
+
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("after")).unwrap();
+        assert_eq!(
+            read_anthropic_oauth_tokens(&path)
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn concurrent_anthropic_token_writes_do_not_collide_or_corrupt() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &sample_anthropic_tokens("seed")).unwrap();
+
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for thread in 0..threads {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..25 {
+                    let tokens = sample_anthropic_tokens(&format!("access-{thread}-{i}"));
+                    write_anthropic_oauth_tokens(&path, &tokens).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["access_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("access-"))
+        );
+        assert_eq!(
+            anthropic_token_dir_entries(tmp.path()),
+            vec!["anthropic_oauth_tokens.json"]
+        );
     }
 }
