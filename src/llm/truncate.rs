@@ -214,6 +214,27 @@ pub fn truncate_with_ellipsis(value: &str, max_chars: usize) -> String {
     format!("{trimmed}{ELLIPSIS}")
 }
 
+/// Byte-budget truncation for provider error bodies and log lines.
+///
+/// Cuts at the last character boundary at or below `max_bytes`, then appends
+/// `...`. Input is trimmed first, and short inputs are returned unchanged, so
+/// the result is at most `max_bytes + 3` bytes.
+///
+/// This never panics. The previous hand-rolled copies sliced at a fixed byte
+/// offset, which panics on multi-byte UTF-8 — precisely what provider error
+/// bodies contain when they echo a prompt.
+pub fn truncate_bytes_with_ellipsis(value: &str, max_bytes: usize) -> String {
+    let text = value.trim();
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
 pub fn format_truncation_notice(
     result: &TruncationResult,
     start_line: usize,
@@ -406,6 +427,47 @@ mod tests {
 
         assert!(notice.contains("offset=51"));
         assert!(notice.contains("/tmp/output.log"));
+    }
+
+    #[test]
+    fn byte_truncation_leaves_short_input_alone_and_trims() {
+        assert_eq!(truncate_bytes_with_ellipsis("short", 500), "short");
+        assert_eq!(truncate_bytes_with_ellipsis("  padded  ", 500), "padded");
+        assert_eq!(truncate_bytes_with_ellipsis("", 500), "");
+    }
+
+    #[test]
+    fn byte_truncation_marks_long_input() {
+        let result = truncate_bytes_with_ellipsis(&"x".repeat(600), 500);
+        assert_eq!(result, format!("{}...", "x".repeat(500)));
+        assert_eq!(result.len(), 503);
+    }
+
+    #[test]
+    fn byte_truncation_respects_multibyte_boundaries() {
+        // The 500th byte lands in the middle of the 2-byte `é`, so the cut
+        // must back up one byte rather than panic.
+        let text = format!("{}é{}", "a".repeat(499), "b".repeat(10));
+        let result = truncate_bytes_with_ellipsis(&text, 500);
+        assert!(result.ends_with("..."));
+        assert_eq!(result, format!("{}...", "a".repeat(499)));
+        assert!(result.is_char_boundary(result.len() - 3));
+    }
+
+    #[test]
+    fn byte_truncation_survives_emoji_and_tiny_budgets() {
+        let emoji = "🎉".repeat(200);
+        // A budget inside a single 4-byte character must back up to zero.
+        assert_eq!(truncate_bytes_with_ellipsis(&emoji, 2), "...");
+        assert_eq!(truncate_bytes_with_ellipsis(&emoji, 0), "...");
+        for budget in 1..40 {
+            let result = truncate_bytes_with_ellipsis(&emoji, budget);
+            assert!(result.len() <= budget + 3, "budget {budget} overflowed");
+        }
+        // Every budget from 1..len must be panic-free.
+        for budget in 1..emoji.len() {
+            let _ = truncate_bytes_with_ellipsis(&emoji, budget);
+        }
     }
 
     #[test]
