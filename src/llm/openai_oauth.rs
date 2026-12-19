@@ -1320,18 +1320,8 @@ fn read_openai_oauth_tokens(path: &Path) -> Option<OpenAiOAuthTokens> {
 }
 
 fn write_openai_oauth_tokens(path: &Path, tokens: &OpenAiOAuthTokens) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        bail!("OpenAI OAuth token path has no parent: {}", path.display());
-    };
-    fs::create_dir_all(parent)?;
     let text = serde_json::to_string_pretty(tokens)?;
-    fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::llm::token_file::write_private_atomic(path, text.as_bytes())
 }
 
 pub fn openai_oauth_available() -> bool {
@@ -1832,22 +1822,139 @@ mod tests {
     // Env-rewriter tests live in `oauth_env::tests` — that's the shared
     // helper both login flows go through.
 
-    #[test]
-    fn token_file_round_trips_through_disk() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("openai_oauth_tokens.json");
-        let tokens = OpenAiOAuthTokens {
-            access_token: Some("at".to_string()),
+    fn sample_openai_tokens(access_token: &str) -> OpenAiOAuthTokens {
+        OpenAiOAuthTokens {
+            access_token: Some(access_token.to_string()),
             refresh_token: Some("rt".to_string()),
             expires_at: Some(1_700_000_000.0),
             account_id: Some("acct".to_string()),
             env_access_token: false,
-        };
+        }
+    }
+
+    fn openai_token_dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn token_file_round_trips_through_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        let tokens = sample_openai_tokens("at");
         write_openai_oauth_tokens(&path, &tokens).unwrap();
         let loaded = read_openai_oauth_tokens(&path).unwrap();
         assert_eq!(loaded.access_token.as_deref(), Some("at"));
         assert_eq!(loaded.refresh_token.as_deref(), Some("rt"));
         assert_eq!(loaded.account_id.as_deref(), Some("acct"));
         assert_eq!(loaded.expires_at, Some(1_700_000_000.0));
+    }
+
+    #[test]
+    fn token_file_replaces_existing_file_and_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        fs::write(&path, "{\"access_token\":\"old\"}").unwrap();
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("new-access")).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["access_token"], json!("new-access"));
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("secret")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("secret-2")).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn token_file_preserves_old_file_and_cleans_temp_on_pre_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("old-token")).unwrap();
+        let old_raw = fs::read_to_string(&path).unwrap();
+
+        crate::llm::token_file::fail_next_write_before_rename();
+        let error = write_openai_oauth_tokens(&path, &sample_openai_tokens("new-token"))
+            .expect_err("pre-rename failure must surface as an error");
+        assert!(!error.to_string().contains("new-token"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), old_raw);
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
+
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("after")).unwrap();
+        assert_eq!(
+            read_openai_oauth_tokens(&path)
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn concurrent_token_writes_do_not_collide_or_corrupt() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("openai_oauth_tokens.json");
+        write_openai_oauth_tokens(&path, &sample_openai_tokens("seed")).unwrap();
+
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for thread in 0..threads {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..25 {
+                    let tokens = sample_openai_tokens(&format!("access-{thread}-{i}"));
+                    write_openai_oauth_tokens(&path, &tokens).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            parsed["access_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("access-"))
+        );
+        assert_eq!(
+            openai_token_dir_entries(tmp.path()),
+            vec!["openai_oauth_tokens.json"]
+        );
     }
 }
