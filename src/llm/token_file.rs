@@ -194,12 +194,15 @@ thread_local! {
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::process::{Child, Command};
     use tokio::task::JoinHandle;
 
     #[derive(Clone)]
@@ -296,6 +299,128 @@ pub(crate) mod test_support {
         pub(crate) fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
         }
+    }
+
+    const REFRESH_CHILD_TOKEN_FILE: &str = "LETHE_TEST_REFRESH_CHILD_TOKEN_FILE";
+    const REFRESH_CHILD_TOKEN_URL: &str = "LETHE_TEST_REFRESH_CHILD_TOKEN_URL";
+    const REFRESH_CHILD_READY: &str = "LETHE_TEST_REFRESH_CHILD_READY";
+    const REFRESH_CHILD_GO: &str = "LETHE_TEST_REFRESH_CHILD_GO";
+    const REFRESH_CHILD_RESULT: &str = "LETHE_TEST_REFRESH_CHILD_RESULT";
+
+    /// Coordinates a test client in a child process with a test client in the
+    /// parent process so both call `ensure_access` at the same time.
+    pub(crate) struct RefreshChildGate {
+        pub(crate) token_file: PathBuf,
+        pub(crate) token_url: String,
+        ready: PathBuf,
+        go: PathBuf,
+        result: PathBuf,
+    }
+
+    impl RefreshChildGate {
+        pub(crate) fn from_env() -> Option<Self> {
+            let token_file = std::env::var_os(REFRESH_CHILD_TOKEN_FILE)?;
+            let token_url = std::env::var(REFRESH_CHILD_TOKEN_URL).ok()?;
+            let ready = std::env::var_os(REFRESH_CHILD_READY)?;
+            let go = std::env::var_os(REFRESH_CHILD_GO)?;
+            let result = std::env::var_os(REFRESH_CHILD_RESULT)?;
+            Some(Self {
+                token_file: PathBuf::from(token_file),
+                token_url,
+                ready: PathBuf::from(ready),
+                go: PathBuf::from(go),
+                result: PathBuf::from(result),
+            })
+        }
+
+        pub(crate) fn new(dir: &Path, token_file: &Path, token_url: &str) -> Self {
+            Self {
+                token_file: token_file.to_path_buf(),
+                token_url: token_url.to_string(),
+                ready: dir.join("refresh-child-ready"),
+                go: dir.join("refresh-child-go"),
+                result: dir.join("refresh-child-result.json"),
+            }
+        }
+
+        pub(crate) fn spawn_child(&self, test_name: &str) -> Child {
+            let exe = std::env::current_exe().expect("current test executable");
+            let mut command = Command::new(exe);
+            command
+                .arg("--exact")
+                .arg(test_name)
+                .arg("--nocapture")
+                .env(REFRESH_CHILD_TOKEN_FILE, &self.token_file)
+                .env(REFRESH_CHILD_TOKEN_URL, &self.token_url)
+                .env(REFRESH_CHILD_READY, &self.ready)
+                .env(REFRESH_CHILD_GO, &self.go)
+                .env(REFRESH_CHILD_RESULT, &self.result)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            command.spawn().expect("spawn refresh child process")
+        }
+
+        pub(crate) fn signal_ready(&self) {
+            std::fs::write(&self.ready, b"ready").expect("write child ready signal");
+        }
+
+        pub(crate) async fn wait_for_ready(&self) {
+            wait_for_path(&self.ready, "child ready signal").await;
+        }
+
+        pub(crate) fn signal_go(&self) {
+            std::fs::write(&self.go, b"go").expect("write go signal");
+        }
+
+        pub(crate) async fn wait_until_go(&self) {
+            wait_for_path(&self.go, "go signal").await;
+        }
+
+        pub(crate) fn write_result(
+            &self,
+            result: &std::result::Result<(), String>,
+            access_token: Option<&str>,
+            refresh_token: Option<&str>,
+        ) {
+            let payload = serde_json::json!({
+                "ok": result.is_ok(),
+                "error": result.as_ref().err(),
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+            });
+            std::fs::write(&self.result, serde_json::to_vec(&payload).unwrap())
+                .expect("write child refresh result");
+        }
+
+        pub(crate) fn read_result(&self) -> Value {
+            let raw = std::fs::read(&self.result).expect("read child refresh result");
+            serde_json::from_slice(&raw).expect("parse child refresh result")
+        }
+
+        pub(crate) async fn wait_for_child(&self, child: Child) {
+            let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("refresh child process timed out")
+                .expect("wait for refresh child process");
+            assert!(
+                output.status.success(),
+                "refresh child process failed with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+
+    async fn wait_for_path(path: &Path, what: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}: {}", path.display()));
     }
 
     async fn read_request_body(socket: &mut tokio::net::TcpStream) -> std::io::Result<String> {

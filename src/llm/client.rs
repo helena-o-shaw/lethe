@@ -3302,4 +3302,78 @@ mod tests {
         assert_eq!(state.access_token.as_deref(), Some("retry-at"));
         assert_eq!(state.refresh_token.as_deref(), Some("retry-rt"));
     }
+
+    #[tokio::test]
+    async fn anthropic_refresh_coordinates_across_processes() {
+        use crate::llm::token_file::test_support::{MockResponse, MockServer, RefreshChildGate};
+
+        if let Some(gate) = RefreshChildGate::from_env() {
+            let client = anthropic_refresh_test_client(&gate.token_file, &gate.token_url);
+            gate.signal_ready();
+            gate.wait_until_go().await;
+            let result = client.ensure_access().await;
+            let (access_token, refresh_token) = {
+                let state = client.tokens.lock().await;
+                (state.access_token.clone(), state.refresh_token.clone())
+            };
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            gate.write_result(&outcome, access_token.as_deref(), refresh_token.as_deref());
+            result.expect("child refresh must succeed");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("anthropic_oauth_tokens.json");
+        write_anthropic_oauth_tokens(&path, &expired_anthropic_tokens("old-at", "old-rt")).unwrap();
+        let server = MockServer::start(vec![
+            MockResponse::json(
+                200,
+                json!({
+                    "access_token": "new-at",
+                    "refresh_token": "new-rt",
+                    "expires_in": 3600
+                }),
+            )
+            .with_delay(Duration::from_millis(300)),
+        ])
+        .await;
+
+        let client = anthropic_refresh_test_client(&path, &server.url);
+        let gate = RefreshChildGate::new(tmp.path(), &path, &server.url);
+        let module = module_path!();
+        let test_name = format!(
+            "{}::anthropic_refresh_coordinates_across_processes",
+            module.strip_prefix("lethe::").unwrap_or(module)
+        );
+        let child = gate.spawn_child(&test_name);
+        gate.wait_for_ready().await;
+        gate.signal_go();
+        client
+            .ensure_access()
+            .await
+            .expect("parent refresh must succeed");
+        gate.wait_for_child(child).await;
+
+        assert_eq!(server.request_count(), 1);
+        let request: Value = serde_json::from_str(&server.requests().remove(0)).unwrap();
+        assert_eq!(request["refresh_token"], json!("old-rt"));
+
+        let state = client.tokens.lock().await;
+        assert_eq!(state.access_token.as_deref(), Some("new-at"));
+        assert_eq!(state.refresh_token.as_deref(), Some("new-rt"));
+        drop(state);
+
+        let child_result = gate.read_result();
+        assert_eq!(
+            child_result["ok"],
+            json!(true),
+            "child result: {child_result}"
+        );
+        assert_eq!(child_result["access_token"], json!("new-at"));
+        assert_eq!(child_result["refresh_token"], json!("new-rt"));
+
+        let on_disk = read_anthropic_oauth_tokens(&path).unwrap();
+        assert_eq!(on_disk.access_token.as_deref(), Some("new-at"));
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("new-rt"));
+    }
 }
