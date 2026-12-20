@@ -217,6 +217,41 @@ pub struct LlmRouterConfig {
     pub api_base: String,
     pub max_output_tokens: u32,
     pub temperature_millidegrees: u32,
+    auth: RouterAuth,
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct RouterAuth {
+    openai_api_key: String,
+    openrouter_api_key: String,
+    opencode_go_api_key: String,
+}
+
+impl RouterAuth {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            openai_api_key: settings.llm.openai_api_key.clone(),
+            openrouter_api_key: settings.llm.openrouter_api_key.clone(),
+            opencode_go_api_key: settings.llm.opencode_go_api_key.clone(),
+        }
+    }
+
+    fn key_for_env(&self, env_name: &str) -> Option<&str> {
+        let key = match env_name {
+            "OPENAI_API_KEY" => &self.openai_api_key,
+            "OPENROUTER_API_KEY" => &self.openrouter_api_key,
+            "OPENCODE_GO_API_KEY" => &self.opencode_go_api_key,
+            _ => return None,
+        };
+        let key = key.trim();
+        (!key.is_empty()).then_some(key)
+    }
+}
+
+impl std::fmt::Debug for RouterAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouterAuth(REDACTED)")
+    }
 }
 
 impl LlmRouterConfig {
@@ -229,6 +264,7 @@ impl LlmRouterConfig {
             api_base: settings.llm.llm_api_base.clone(),
             max_output_tokens: settings.llm.llm_max_output,
             temperature_millidegrees: 700,
+            auth: RouterAuth::from_settings(settings),
         }
     }
 
@@ -1173,7 +1209,7 @@ fn build_client(config: &LlmRouterConfig) -> Client {
             let Some(target) = router_target_for_model(&raw_model, &resolver_config) else {
                 return Ok(service_target);
             };
-            Ok(target.into_service_target())
+            Ok(target.into_service_target(&resolver_config.auth))
         },
     );
     Client::builder()
@@ -1190,10 +1226,14 @@ struct RouterTarget {
 }
 
 impl RouterTarget {
-    fn into_service_target(self) -> ServiceTarget {
+    fn into_service_target(self, configured_auth: &RouterAuth) -> ServiceTarget {
+        let auth = match configured_auth.key_for_env(&self.auth_env) {
+            Some(key) => AuthData::from_single(key),
+            None => AuthData::from_env(self.auth_env),
+        };
         ServiceTarget {
             endpoint: Endpoint::from_owned(self.endpoint),
-            auth: AuthData::from_env(self.auth_env),
+            auth,
             model: ModelIden::new(self.adapter, self.model_name),
         }
     }
@@ -2586,6 +2626,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         assert_eq!(config.model_for(false), "gpt-5");
@@ -2602,6 +2643,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         // Unset -> no switching.
         assert!(!config.has_tool_model());
@@ -2801,6 +2843,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2820,6 +2863,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 700,
+            auth: RouterAuth::default(),
         }
     }
 
@@ -2918,6 +2962,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2937,6 +2982,7 @@ mod tests {
             api_base: "http://localhost:8090/v1".to_string(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2957,6 +3003,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
 
         let target = router_target_for_model(&config.model, &config).unwrap();
@@ -2977,6 +3024,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(should_use_openai_oauth(&config.model, &config));
 
@@ -2996,6 +3044,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
 
@@ -3008,6 +3057,7 @@ mod tests {
             api_base: "http://localhost:8080/v1/".to_string(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
     }
@@ -3022,6 +3072,7 @@ mod tests {
             api_base: String::new(),
             max_output_tokens: 100,
             temperature_millidegrees: 500,
+            auth: RouterAuth::default(),
         };
         assert!(!should_use_openai_oauth(&config.model, &config));
     }

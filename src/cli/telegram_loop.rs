@@ -1706,29 +1706,8 @@ mod tests {
         }
     }
 
-    struct TestApiKeyGuard(Option<std::ffi::OsString>);
-
-    impl TestApiKeyGuard {
-        fn set() -> Self {
-            let previous = std::env::var_os("OPENAI_API_KEY");
-            // SAFETY: the previous value is restored on drop.
-            unsafe { std::env::set_var("OPENAI_API_KEY", "test-key") };
-            Self(previous)
-        }
-    }
-
-    impl Drop for TestApiKeyGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(previous) => unsafe { std::env::set_var("OPENAI_API_KEY", previous) },
-                None => unsafe { std::env::remove_var("OPENAI_API_KEY") },
-            }
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_telegram_turn_still_delivers_its_reply() {
-        let _api_key = TestApiKeyGuard::set();
         let telegram = start_mock_telegram().await;
         let llm = start_mock_llm().await;
 
@@ -1738,6 +1717,7 @@ mod tests {
         settings.llm.llm_model_aux = "test-model".to_string();
         settings.llm.llm_provider = "openai".to_string();
         settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
         settings.telegram.bot_token = "test-token".to_string();
         settings.background.actors_enabled = false;
         settings.background.hippocampus_enabled = false;
