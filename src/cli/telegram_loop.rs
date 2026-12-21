@@ -1571,18 +1571,27 @@ mod tests {
         (request_line, buf[header_end..body_end].to_vec())
     }
 
-    async fn write_http_response(
+    async fn write_http_response_with_status(
         stream: &mut tokio::net::TcpStream,
+        status: &str,
         content_type: &str,
         body: &str,
     ) {
         use tokio::io::AsyncWriteExt;
 
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        write_http_response_with_status(stream, "200 OK", content_type, body).await;
     }
 
     struct MockTelegramServer {
@@ -1598,26 +1607,56 @@ mod tests {
     }
 
     async fn start_mock_telegram() -> MockTelegramServer {
+        start_mock_telegram_failing_send(None).await
+    }
+
+    async fn start_mock_telegram_failing_send(
+        fail_on_attempt: Option<usize>,
+    ) -> MockTelegramServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let sent_messages = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let send_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sent_clone = sent_messages.clone();
+        let attempts_clone = send_attempts.clone();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let sent_messages = sent_clone.clone();
+                let send_attempts = attempts_clone.clone();
                 tokio::spawn(async move {
                     let (request_line, body) = read_http_request(&mut stream).await;
-                    let response = if request_line.contains("/sendMessage") {
+                    if request_line.contains("/sendMessage") {
+                        let attempt =
+                            send_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        if Some(attempt) == fail_on_attempt {
+                            write_http_response_with_status(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                "application/json",
+                                r#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#,
+                            )
+                            .await;
+                            return;
+                        }
                         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
                             && let Some(text) = value.get("text").and_then(|text| text.as_str())
                         {
                             sent_messages.lock().await.push(text.to_string());
                         }
-                        r#"{"ok":true,"result":{"message_id":1}}"#.to_string()
+                        write_http_response(
+                            &mut stream,
+                            "application/json",
+                            r#"{"ok":true,"result":{"message_id":1}}"#,
+                        )
+                        .await;
                     } else {
-                        r#"{"ok":true,"result":true}"#.to_string()
-                    };
-                    write_http_response(&mut stream, "application/json", &response).await;
+                        write_http_response(
+                            &mut stream,
+                            "application/json",
+                            r#"{"ok":true,"result":true}"#,
+                        )
+                        .await;
+                    }
                 });
             }
         });
@@ -1704,6 +1743,85 @@ mod tests {
             requests,
             task,
         }
+    }
+
+    async fn start_mock_llm_with_reply(reply: String) -> MockLlmServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut stream).await;
+                    let body = openai_sse_reply(&reply);
+                    write_http_response(&mut stream, "text/event-stream", &body).await;
+                });
+            }
+        });
+        MockLlmServer {
+            base_url: format!("http://{addr}/v1"),
+            first_started: Arc::new(tokio::sync::Notify::new()),
+            release_first: Arc::new(tokio::sync::Notify::new()),
+            requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            task,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_reply_retries_transient_http_failure_and_delivers_all_chunks() {
+        let telegram = start_mock_telegram_failing_send(Some(2)).await;
+        let reply = "x".repeat(9000);
+        let llm = start_mock_llm_with_reply(reply).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = lethe::config::test_settings(tmp.path());
+        settings.llm.llm_model = "test-model".to_string();
+        settings.llm.llm_model_aux = "test-model".to_string();
+        settings.llm.llm_provider = "openai".to_string();
+        settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
+        settings.telegram.bot_token = "test-token".to_string();
+        settings.background.actors_enabled = false;
+        settings.background.hippocampus_enabled = false;
+        settings.background.curator_enabled = false;
+        settings.background.heartbeat_enabled = false;
+        settings.background.debounce_seconds = 0.02;
+
+        let agent = Arc::new(Agent::from_settings(settings.clone()).unwrap());
+        let client = TelegramClient::new("test-token", vec![7])
+            .unwrap()
+            .with_api_base(telegram.base_url.clone());
+        let options = AgentOptions {
+            use_hippocampus: false,
+            ..Default::default()
+        };
+        let manager = ConversationManager::new(Duration::from_millis(20));
+        let callback = telegram_process_callback(client, agent, settings, options);
+
+        manager
+            .add_message(100, 7, "question", None, Some(callback))
+            .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if !manager.is_processing(100).await
+                    && !manager.is_debouncing(100).await
+                    && manager.pending_count(100).await == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let sent = telegram.sent_messages.lock().await.clone();
+        assert_eq!(
+            sent.len(),
+            3,
+            "a transient send failure must not drop the rest of a long reply"
+        );
+        assert_eq!(sent.iter().map(String::len).sum::<usize>(), 9000);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

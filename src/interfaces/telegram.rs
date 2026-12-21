@@ -105,6 +105,10 @@ pub struct TelegramClient {
 
 const TELEGRAM_ALLOWED_UPDATES: &str = "[\"message\",\"message_reaction\",\"callback_query\"]";
 const PENDING_REPLY_KEYBOARD_TTL: Duration = Duration::from_secs(30 * 60);
+const SEND_MESSAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const SEND_MESSAGE_MAX_ATTEMPTS: usize = 3;
+const SEND_MESSAGE_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const SEND_MESSAGE_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
 impl TelegramClient {
     pub fn new(token: impl Into<String>, allowed_user_ids: Vec<i64>) -> TelegramResult<Self> {
@@ -228,7 +232,7 @@ impl TelegramClient {
         // still fails to parse, fall back to the original plain text.
         let html = markdown_to_telegram_html(text);
         let message_id = match self
-            .send_message_with_mode(chat_id, &html, Some("HTML"), reply_markup)
+            .send_message_with_retry(chat_id, &html, Some("HTML"), reply_markup)
             .await
         {
             Ok(id) => id,
@@ -237,7 +241,7 @@ impl TelegramClient {
                     error = %error,
                     "Telegram rejected HTML parse, retrying as plain text"
                 );
-                self.send_message_with_mode(chat_id, text, None, reply_markup)
+                self.send_message_with_retry(chat_id, text, None, reply_markup)
                     .await?
             }
             Err(error) => return Err(error),
@@ -248,6 +252,41 @@ impl TelegramClient {
         Ok(message_id)
     }
 
+    async fn send_message_with_retry(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<&TelegramReplyMarkup>,
+    ) -> TelegramResult<i64> {
+        let mut attempt = 0;
+        loop {
+            match self
+                .send_message_with_mode(chat_id, text, parse_mode, reply_markup)
+                .await
+            {
+                Ok(message_id) => return Ok(message_id),
+                Err(error)
+                    if attempt + 1 < SEND_MESSAGE_MAX_ATTEMPTS
+                        && is_retryable_send_error(&error) =>
+                {
+                    let delay = send_retry_delay(&error, attempt);
+                    attempt += 1;
+                    // Do not log the error itself: reqwest errors include the
+                    // request URL, which contains the bot token.
+                    tracing::warn!(
+                        attempt,
+                        max_attempts = SEND_MESSAGE_MAX_ATTEMPTS,
+                        delay_ms = delay.as_millis() as u64,
+                        "Telegram send failed; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     async fn send_message_with_mode(
         &self,
         chat_id: i64,
@@ -256,12 +295,14 @@ impl TelegramClient {
         reply_markup: Option<&TelegramReplyMarkup>,
     ) -> TelegramResult<i64> {
         // Telegram returns 400 with a structured `{ok:false, description:"..."}`
-        // body when markdown parsing fails. Skip `error_for_status()` so the
-        // description survives into [`TelegramError::Api`] for callers (e.g.
-        // [`is_parse_entity_error`]) to inspect.
+        // body when markdown parsing fails. Do not use `error_for_status()` so
+        // the description survives into [`TelegramError::Api`] for callers (e.g.
+        // [`is_parse_entity_error`]) to inspect. Include the HTTP status in the
+        // error so transient 429/5xx failures can be retried.
         let response = self
             .http
             .post(self.method_url("sendMessage"))
+            .timeout(SEND_MESSAGE_REQUEST_TIMEOUT)
             .json(&SendMessageRequest {
                 chat_id,
                 text,
@@ -270,10 +311,19 @@ impl TelegramClient {
                 reply_markup,
             })
             .send()
-            .await?
-            .json::<TelegramResponse<SentTelegramMessage>>()
             .await?;
-        response.into_result().map(|message| message.message_id)
+        let status = response.status();
+        let body = response.text().await?;
+        let parsed = serde_json::from_str::<TelegramResponse<SentTelegramMessage>>(&body).map_err(
+            |error| TelegramError::Api(format!("HTTP {status}: invalid response: {error}")),
+        )?;
+        match parsed.into_result() {
+            Ok(message) => Ok(message.message_id),
+            Err(TelegramError::Api(description)) if !status.is_success() => {
+                Err(TelegramError::Api(format!("HTTP {status}: {description}")))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn send_chat_action(&self, chat_id: i64, action: &str) -> TelegramResult<bool> {
@@ -1572,6 +1622,48 @@ fn is_parse_entity_error(error: &TelegramError) -> bool {
         || message.contains("can't find end")
         || message.contains("unsupported start tag")
         || (message.contains("400") && message.contains("entities"))
+}
+
+fn is_retryable_send_error(error: &TelegramError) -> bool {
+    match error {
+        TelegramError::Http(_) => true,
+        TelegramError::Api(message) => telegram_http_status(message)
+            .is_some_and(|status| status == 429 || (500..600).contains(&status)),
+        _ => false,
+    }
+}
+
+fn telegram_http_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("HTTP ")?;
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+fn send_retry_delay(error: &TelegramError, attempt: usize) -> Duration {
+    let backoff = SEND_MESSAGE_RETRY_BASE_DELAY * (1u32 << attempt.min(4));
+    let retry_after = match error {
+        TelegramError::Api(message) => parse_retry_after_seconds(message),
+        _ => None,
+    };
+    retry_after
+        .map(Duration::from_secs)
+        .unwrap_or(backoff)
+        .max(backoff)
+        .min(SEND_MESSAGE_RETRY_MAX_DELAY)
+}
+
+fn parse_retry_after_seconds(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    let index = lower.find("retry after")?;
+    lower[index + "retry after".len()..]
+        .trim_start_matches(|ch: char| ch == ':' || ch.is_whitespace())
+        .split(|ch: char| !ch.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 #[derive(Debug, Serialize)]
