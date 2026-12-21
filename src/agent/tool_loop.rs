@@ -180,10 +180,28 @@ fn clamp_chat_request_to_budget(
 
 const TOOL_IMAGE_MARKER: &str = "lethe_tool_image_view";
 
+fn internal_user_nudge(text: impl Into<String>) -> ChatMessage {
+    ChatMessage::user(MessageContent::from_parts(vec![
+        ContentPart::Text(text.into()),
+        ContentPart::Custom(genai::chat::CustomPart {
+            model_iden: None,
+            data: json!({"type": crate::llm::openai_oauth::INTERNAL_USER_NUDGE_MARKER}),
+        }),
+    ]))
+}
+
 fn is_real_user_message(message: &ChatMessage) -> bool {
     message.role == ChatRole::User
         && !message.content.clone().into_parts().iter().any(|part| {
-            matches!(part, ContentPart::Custom(custom) if custom.typ() == Some(TOOL_IMAGE_MARKER))
+            matches!(
+                part,
+                ContentPart::Custom(custom)
+                    if matches!(
+                        custom.typ(),
+                        Some(TOOL_IMAGE_MARKER)
+                            | Some(crate::llm::openai_oauth::INTERNAL_USER_NUDGE_MARKER)
+                    )
+            )
         })
 }
 
@@ -701,9 +719,8 @@ pub(super) async fn complete_turn_with_tools_config_shared(
                     tool_model = %router.config().tool_model(),
                     "tool model returned empty; falling back to the base model for this chain"
                 );
-                request.messages.push(ChatMessage::user(
-                    "[The tool model returned an empty response. Continue the task from the tool results above.]"
-                        .to_string(),
+                request.messages.push(internal_user_nudge(
+                    "[The tool model returned an empty response. Continue the task from the tool results above.]",
                 ));
                 continue;
             }
@@ -718,9 +735,8 @@ pub(super) async fn complete_turn_with_tools_config_shared(
                 break;
             }
             tracing::warn!(empty_count, "empty response, nudging model");
-            request.messages.push(ChatMessage::user(
-                "[You returned an empty response. Respond to the user with what you know so far.]"
-                    .to_string(),
+            request.messages.push(internal_user_nudge(
+                "[You returned an empty response. Respond to the user with what you know so far.]",
             ));
             continue;
         }
@@ -910,9 +926,8 @@ pub(super) async fn complete_turn_with_tools_config_shared(
 
         if let Some(reason) = &circuit_breaker_reason {
             tracing::warn!(reason = %reason, "circuit breaker triggered");
-            request.messages.push(ChatMessage::user(
-                "[Circuit breaker triggered. Stop tool exploration. Respond with a concise partial report now.]"
-                    .to_string(),
+            request.messages.push(internal_user_nudge(
+                "[Circuit breaker triggered. Stop tool exploration. Respond with a concise partial report now.]",
             ));
             break;
         }
@@ -934,7 +949,7 @@ pub(super) async fn complete_turn_with_tools_config_shared(
         &context.settings.paths.config_dir,
     );
     let nudge = wrap_up_nudge(&prompts, total_tool_calls, &stop_reason);
-    request.messages.push(ChatMessage::user(nudge));
+    request.messages.push(internal_user_nudge(nudge));
     request.tools = None;
     let router = context
         .router
@@ -1506,6 +1521,19 @@ mod tests {
 
         // A different call resets the streak.
         assert_eq!(tracker.observe("read_file:{\"p\":\"a\"}", "contents"), 1);
+    }
+
+    #[test]
+    fn internal_user_nudge_is_marked_as_non_user_boundary() {
+        let message = internal_user_nudge("[WRAP UP]");
+        assert!(message.content.parts().iter().any(|part| {
+            matches!(
+                part,
+                ContentPart::Custom(custom)
+                    if custom.typ() == Some(crate::llm::openai_oauth::INTERNAL_USER_NUDGE_MARKER)
+            )
+        }));
+        assert!(!is_real_user_message(&message));
     }
 
     #[test]

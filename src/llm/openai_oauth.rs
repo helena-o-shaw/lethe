@@ -605,6 +605,7 @@ fn build_user_agent() -> String {
 // --- Body shaping ------------------------------------------------------------
 
 const OPENAI_OAUTH_MAX_BODY_BYTES: usize = 500_000;
+pub(crate) const INTERNAL_USER_NUDGE_MARKER: &str = "lethe_internal_user_nudge";
 
 fn openai_body_size_bytes(body: &Value) -> usize {
     serde_json::to_vec(body)
@@ -662,13 +663,6 @@ fn openai_responses_body(
     let mut input_items: Vec<Value> = Vec::new();
     let mut user_boundaries = Vec::new();
     for message in request.messages {
-        if message.role == ChatRole::User
-            && !message.content.clone().into_parts().iter().any(|part| {
-                matches!(part, ContentPart::Custom(custom) if custom.typ() == Some("lethe_tool_image_view"))
-            })
-        {
-            user_boundaries.push(input_items.len());
-        }
         match message.role {
             ChatRole::System => {
                 for text in message.content.into_texts() {
@@ -678,7 +672,25 @@ fn openai_responses_body(
                     }
                 }
             }
-            ChatRole::User => input_items.extend(openai_user_input_items(message.content)),
+            ChatRole::User => {
+                let marked = message.content.clone().into_parts().iter().any(|part| {
+                    matches!(
+                        part,
+                        ContentPart::Custom(custom)
+                            if matches!(
+                                custom.typ(),
+                                Some("lethe_tool_image_view") | Some(INTERNAL_USER_NUDGE_MARKER)
+                            )
+                    )
+                });
+                let items = openai_user_input_items(message.content);
+                let starts_with_user_item =
+                    items.first().and_then(|item| item["role"].as_str()) == Some("user");
+                if starts_with_user_item && !marked {
+                    user_boundaries.push(input_items.len());
+                }
+                input_items.extend(items);
+            }
             ChatRole::Assistant => {
                 input_items.extend(openai_assistant_input_items(message.content));
             }
@@ -714,6 +726,7 @@ fn openai_responses_body(
     }
     validate_openai_tool_pairs(&body)?;
     trim_openai_input_items(&mut body, &user_boundaries)?;
+    validate_openai_tool_pairs(&body)?;
     Ok(body)
 }
 
@@ -724,7 +737,7 @@ fn validate_openai_tool_pairs(body: &Value) -> Result<()> {
         match item["type"].as_str() {
             Some("function_call") => {
                 let id = item["call_id"].as_str().unwrap_or("");
-                if id.is_empty() {
+                if id.trim().is_empty() {
                     return Err(anyhow!("OpenAI OAuth tool call has empty call ID"));
                 }
                 if !seen.insert(id.to_string()) {
@@ -734,7 +747,7 @@ fn validate_openai_tool_pairs(body: &Value) -> Result<()> {
             }
             Some("function_call_output") => {
                 let id = item["call_id"].as_str().unwrap_or("");
-                if id.is_empty() {
+                if id.trim().is_empty() {
                     return Err(anyhow!("OpenAI OAuth tool result has empty call ID"));
                 }
                 if !calls.remove(id) {
@@ -1995,6 +2008,102 @@ mod tests {
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"][0]["text"], json!("current"));
+    }
+
+    fn internal_nudge(text: &str) -> ChatMessage {
+        ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text(text.to_string()),
+            ContentPart::Custom(genai::chat::CustomPart {
+                model_iden: None,
+                data: json!({"type": INTERNAL_USER_NUDGE_MARKER}),
+            }),
+        ]))
+    }
+
+    #[test]
+    fn empty_user_message_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let call = || {
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )]))
+        };
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("x".repeat(520_000)),
+            call(),
+            ChatMessage::user(""),
+            ChatMessage::from(ToolResponse::new("A", "ok")),
+            ChatMessage::user("current"),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["role"], json!("user"));
+        assert_eq!(input[0]["content"][0]["text"], json!("current"));
+
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current"),
+            call(),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            ChatMessage::user(""),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn internal_nudge_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current question"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            internal_nudge("[WRAP UP: respond now]"),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn whitespace_only_call_ids_are_rejected() {
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "   ".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::from(genai::chat::ToolResponse::new(
+            " \t ", "done",
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
     }
 
     #[test]
