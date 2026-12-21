@@ -26,6 +26,8 @@ pub enum TelegramError {
     MissingToken,
     #[error("telegram api error: {0}")]
     Api(String),
+    #[error("telegram transport error: {0}")]
+    Transport(String),
     #[error(transparent)]
     Http(#[from] reqwest::Error),
     #[error(transparent)]
@@ -311,9 +313,13 @@ impl TelegramClient {
                 reply_markup,
             })
             .send()
-            .await?;
+            .await
+            .map_err(|error| self.redacted_transport_error(error))?;
         let status = response.status();
-        let body = response.text().await?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| self.redacted_transport_error(error))?;
         let parsed = serde_json::from_str::<TelegramResponse<SentTelegramMessage>>(&body).map_err(
             |error| TelegramError::Api(format!("HTTP {status}: invalid response: {error}")),
         )?;
@@ -454,6 +460,17 @@ impl TelegramClient {
 
     fn method_url(&self, method: &str) -> String {
         format!("{}/bot{}/{}", self.api_base, self.token, method)
+    }
+
+    fn redacted_transport_error(&self, error: reqwest::Error) -> TelegramError {
+        let mut message = redact_token(&error.to_string(), &self.token);
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            message.push_str(": ");
+            message.push_str(&redact_token(&cause.to_string(), &self.token));
+            source = cause.source();
+        }
+        TelegramError::Transport(message)
     }
 }
 
@@ -1626,11 +1643,24 @@ fn is_parse_entity_error(error: &TelegramError) -> bool {
 
 fn is_retryable_send_error(error: &TelegramError) -> bool {
     match error {
-        TelegramError::Http(_) => true,
+        TelegramError::Http(_) | TelegramError::Transport(_) => true,
         TelegramError::Api(message) => telegram_http_status(message)
             .is_some_and(|status| status == 429 || (500..600).contains(&status)),
         _ => false,
     }
+}
+
+fn redact_token(message: &str, token: &str) -> String {
+    if token.is_empty() {
+        return message.to_string();
+    }
+    let mut redacted = message.replace(token, "[redacted]");
+    for encoded in [token.replace(':', "%3A"), token.replace(':', "%3a")] {
+        if encoded != token {
+            redacted = redacted.replace(&encoded, "[redacted]");
+        }
+    }
+    redacted
 }
 
 fn telegram_http_status(message: &str) -> Option<u16> {
@@ -3032,5 +3062,140 @@ mod tests {
             response.into_result().unwrap_err(),
             TelegramError::Api(message) if message == "Forbidden"
         ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FailingSendMode {
+        DropResponse,
+        TruncateBody,
+    }
+
+    struct FailingTelegramServer {
+        base_url: String,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FailingTelegramServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_failing_telegram_server(mode: FailingSendMode) -> FailingTelegramServer {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                attempts_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if let Some(pos) =
+                            request.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < header_end + content_length {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    match mode {
+                        FailingSendMode::DropResponse => {}
+                        FailingSendMode::TruncateBody => {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"ok\":",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        FailingTelegramServer {
+            base_url: format!("http://{addr}"),
+            attempts,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_send_attempts_redact_token_from_errors() {
+        use std::sync::atomic::Ordering;
+
+        let token = "123456:secret-test-token";
+        for mode in [FailingSendMode::DropResponse, FailingSendMode::TruncateBody] {
+            let server = start_failing_telegram_server(mode).await;
+            let client = TelegramClient::new(token, vec![7])
+                .unwrap()
+                .with_api_base(server.base_url.clone());
+
+            let error = client.send_message(100, "hello").await.unwrap_err();
+
+            assert_eq!(
+                server.attempts.load(Ordering::SeqCst),
+                SEND_MESSAGE_MAX_ATTEMPTS
+            );
+            let display = error.to_string();
+            let error_debug = format!("{error:?}");
+            let anyhow_debug = format!("{:?}", anyhow::Error::from(error));
+            for diagnostic in [&display, &error_debug, &anyhow_debug] {
+                assert!(!diagnostic.contains(token), "token leaked: {diagnostic}");
+                assert!(
+                    !diagnostic.contains("secret-test-token"),
+                    "token secret leaked: {diagnostic}"
+                );
+                assert!(
+                    !diagnostic.contains("123456"),
+                    "token id leaked: {diagnostic}"
+                );
+            }
+            match mode {
+                FailingSendMode::DropResponse => {
+                    assert!(
+                        display.contains("/sendMessage"),
+                        "request context should stay visible: {display}"
+                    );
+                    assert!(
+                        display.contains("[redacted]"),
+                        "token should be redacted in place: {display}"
+                    );
+                }
+                FailingSendMode::TruncateBody => {
+                    assert!(
+                        display.contains("error decoding response body"),
+                        "body read failure should stay visible: {display}"
+                    );
+                }
+            }
+        }
     }
 }
