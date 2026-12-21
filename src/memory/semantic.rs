@@ -45,7 +45,7 @@ pub struct SemanticHit {
     pub distance: f64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SemanticIndexConfig {
     pub enabled: bool,
     pub provider: String,

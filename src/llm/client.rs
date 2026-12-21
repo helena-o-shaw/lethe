@@ -361,8 +361,17 @@ pub struct LlmRouter {
 impl LlmRouter {
     pub fn new(config: LlmRouterConfig) -> Self {
         let client = build_client(&config);
-        let anthropic_oauth = AnthropicOAuthClient::from_env();
-        let openai_oauth = crate::llm::openai_oauth::OpenAiOAuthClient::from_env();
+        // A configured API base is an explicit OpenAI-compatible endpoint, so
+        // subscription OAuth tokens must not take part. Skipping the lookup also
+        // keeps custom-endpoint tests independent of local OAuth state.
+        let (anthropic_oauth, openai_oauth) = if normalize_api_base(&config.api_base).is_some() {
+            (None, None)
+        } else {
+            (
+                AnthropicOAuthClient::from_env(),
+                crate::llm::openai_oauth::OpenAiOAuthClient::from_env(),
+            )
+        };
         Self {
             client,
             config,
