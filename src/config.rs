@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::memory::SemanticIndexConfig;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeMode {
     Telegram,
@@ -197,6 +199,7 @@ pub struct Settings {
     pub transcription: TranscriptionConfig,
     pub background: BackgroundConfig,
     pub hosted_plugins: HostedPluginsConfig,
+    pub embedding: SemanticIndexConfig,
 }
 
 impl Settings {
@@ -286,6 +289,7 @@ impl Settings {
                 replace_local_todos: env_bool("LETHE_HOSTED_DISABLE_LOCAL_TODOS", false),
                 catalog_ttl_seconds: env_u64("LETHE_HOSTED_CATALOG_TTL", 30),
             },
+            embedding: SemanticIndexConfig::from_env(),
             paths,
         }
     }
@@ -431,6 +435,11 @@ pub fn test_settings(root: &std::path::Path) -> Settings {
             api_token: String::new(),
             replace_local_todos: false,
             catalog_ttl_seconds: 30,
+        },
+        embedding: SemanticIndexConfig {
+            enabled: true,
+            provider: "hash".to_string(),
+            model: String::new(),
         },
     }
 }

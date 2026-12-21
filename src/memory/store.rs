@@ -15,6 +15,7 @@ use super::blocks::{BlockManager, MemoryBlock, MemoryError};
 use super::db::MemoryDb;
 use super::messages::{MessageHistory, MessageHistoryError, MessageRole, StoredMessage};
 use super::notes::{NoteError, NoteSearchResult, NoteStore};
+use super::semantic::SemanticIndexConfig;
 
 #[derive(Debug, Error)]
 pub enum MemoryStoreError {
@@ -60,11 +61,12 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn from_settings(settings: &Settings) -> MemoryStoreResult<Self> {
-        Self::open_with_data_path(
+        Self::open_with_data_path_and_config(
             &settings.paths.workspace_dir,
             Some(&settings.paths.db_path),
             &settings.paths.notes_dir,
             settings.paths.memory_dir.join("lethe-memory.db"),
+            &settings.embedding,
         )
     }
 
@@ -86,6 +88,22 @@ impl MemoryStore {
         notes_dir: impl Into<PathBuf>,
         memory_data_path: impl Into<PathBuf>,
     ) -> MemoryStoreResult<Self> {
+        Self::open_with_data_path_and_config(
+            workspace_dir,
+            legacy_db_path,
+            notes_dir,
+            memory_data_path,
+            &SemanticIndexConfig::from_env(),
+        )
+    }
+
+    fn open_with_data_path_and_config(
+        workspace_dir: impl Into<PathBuf>,
+        legacy_db_path: Option<impl Into<PathBuf>>,
+        notes_dir: impl Into<PathBuf>,
+        memory_data_path: impl Into<PathBuf>,
+        embedding: &SemanticIndexConfig,
+    ) -> MemoryStoreResult<Self> {
         let workspace_dir = workspace_dir.into();
         let legacy_db_path = legacy_db_path.map(Into::into);
         let notes_dir = notes_dir.into();
@@ -97,7 +115,7 @@ impl MemoryStore {
 
         let blocks = BlockManager::new(workspace_dir.join("memory"))?;
         blocks.init_embedded_defaults()?;
-        let memory_db = MemoryDb::open(&memory_data_path)?;
+        let memory_db = MemoryDb::open_with_config(&memory_data_path, embedding)?;
         let archival = ArchivalMemory::from_db(memory_db.clone());
         let messages =
             MessageHistory::open_with_embedder(&memory_data_path, memory_db.embedder().clone())?;

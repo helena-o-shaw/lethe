@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::codec::{ensure_parent, f32_slice_as_bytes, open_conn, parent_dir, semantic_score};
 use super::search::clean_tags;
-use super::semantic::{EmbeddingEngine, LEGACY_EMBEDDING_DIMENSIONS};
+use super::semantic::{EmbeddingEngine, LEGACY_EMBEDDING_DIMENSIONS, SemanticIndexConfig};
 
 pub const TABLE_NAME: &str = "memory";
 pub const VEC_TABLE_NAME: &str = "memory_vec";
@@ -70,9 +70,16 @@ pub struct MemoryDb {
 
 impl MemoryDb {
     pub fn open(data_path: impl Into<PathBuf>) -> rusqlite::Result<Self> {
+        Self::open_with_config(data_path, &SemanticIndexConfig::from_env())
+    }
+
+    pub(crate) fn open_with_config(
+        data_path: impl Into<PathBuf>,
+        config: &SemanticIndexConfig,
+    ) -> rusqlite::Result<Self> {
         let data_path = data_path.into();
         let db = Self {
-            embedder: EmbeddingEngine::from_env(parent_dir(&data_path)),
+            embedder: EmbeddingEngine::from_config(config, parent_dir(&data_path)),
             data_path,
         };
         db.ensure_schema()?;

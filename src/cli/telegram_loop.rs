@@ -519,9 +519,6 @@ fn telegram_process_callback(
         let settings = settings.clone();
         let options = options.clone();
         Box::pin(async move {
-            if context.interrupt.is_interrupted() {
-                return Ok(());
-            }
             tracing::info!(
                 chat_id = context.chat_id,
                 user_id = context.user_id,
@@ -589,23 +586,26 @@ fn telegram_process_callback(
                         return Err(error);
                     }
                 };
-            if !context.interrupt.is_interrupted() {
-                tracing::info!(
-                    chat_id = context.chat_id,
-                    response_chars = response.chars().count(),
-                    "telegram conversation turn completed"
-                );
-                send_guarded_telegram_final_response(&client, context.chat_id, &response, guard)
-                    .await?;
-                agent.emit_conversation_event(
-                    "message",
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": response,
-                        "source": "telegram",
-                    }),
-                );
-            }
+            // Deliver the completed reply even if a new message set the
+            // interrupt token mid-turn. The work is done and already persisted
+            // to history; dropping it here loses the reply from the chat. The
+            // queued message is processed after this turn (same contract as
+            // the API transport).
+            tracing::info!(
+                chat_id = context.chat_id,
+                response_chars = response.chars().count(),
+                "telegram conversation turn completed"
+            );
+            send_guarded_telegram_final_response(&client, context.chat_id, &response, guard)
+                .await?;
+            agent.emit_conversation_event(
+                "message",
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": response,
+                    "source": "telegram",
+                }),
+            );
             Ok(())
         })
     })
@@ -1536,6 +1536,238 @@ mod tests {
         assert_eq!(metadata_i64(&metadata, "user_id"), Some(30));
         assert_eq!(metadata_i64(&metadata, "message_id"), Some(40));
         assert_eq!(metadata_i64(&metadata, "update_id"), Some(10));
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "http client closed before sending request headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let request_line = headers.lines().next().unwrap_or("").to_string();
+        let content_length = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_end = (header_end + content_length).min(buf.len());
+        (request_line, buf[header_end..body_end].to_vec())
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    struct MockTelegramServer {
+        base_url: String,
+        sent_messages: Arc<tokio::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockTelegramServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock_telegram() -> MockTelegramServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_messages = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sent_clone = sent_messages.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let sent_messages = sent_clone.clone();
+                tokio::spawn(async move {
+                    let (request_line, body) = read_http_request(&mut stream).await;
+                    let response = if request_line.contains("/sendMessage") {
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
+                            && let Some(text) = value.get("text").and_then(|text| text.as_str())
+                        {
+                            sent_messages.lock().await.push(text.to_string());
+                        }
+                        r#"{"ok":true,"result":{"message_id":1}}"#.to_string()
+                    } else {
+                        r#"{"ok":true,"result":true}"#.to_string()
+                    };
+                    write_http_response(&mut stream, "application/json", &response).await;
+                });
+            }
+        });
+        MockTelegramServer {
+            base_url: format!("http://{addr}"),
+            sent_messages,
+            task,
+        }
+    }
+
+    struct MockLlmServer {
+        base_url: String,
+        first_started: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockLlmServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn openai_sse_reply(text: &str) -> String {
+        let content = json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": null
+            }]
+        });
+        let stop = json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        format!("data: {content}\n\ndata: {stop}\n\ndata: [DONE]\n\n")
+    }
+
+    async fn start_mock_llm() -> MockLlmServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started_clone = first_started.clone();
+        let release_clone = release_first.clone();
+        let requests_clone = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let first_started = started_clone.clone();
+                let release_first = release_clone.clone();
+                let requests = requests_clone.clone();
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut stream).await;
+                    let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let text = if index == 0 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                        "first reply"
+                    } else {
+                        "second reply"
+                    };
+                    let body = openai_sse_reply(text);
+                    write_http_response(&mut stream, "text/event-stream", &body).await;
+                });
+            }
+        });
+        MockLlmServer {
+            base_url: format!("http://{addr}/v1"),
+            first_started,
+            release_first,
+            requests,
+            task,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_telegram_turn_still_delivers_its_reply() {
+        let telegram = start_mock_telegram().await;
+        let llm = start_mock_llm().await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = lethe::config::test_settings(tmp.path());
+        settings.llm.llm_model = "test-model".to_string();
+        settings.llm.llm_model_aux = "test-model".to_string();
+        settings.llm.llm_provider = "openai".to_string();
+        settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
+        settings.telegram.bot_token = "test-token".to_string();
+        settings.background.actors_enabled = false;
+        settings.background.hippocampus_enabled = false;
+        settings.background.curator_enabled = false;
+        settings.background.heartbeat_enabled = false;
+        settings.background.debounce_seconds = 0.02;
+
+        let agent = Arc::new(Agent::from_settings(settings.clone()).unwrap());
+        let client = TelegramClient::new("test-token", vec![7])
+            .unwrap()
+            .with_api_base(telegram.base_url.clone());
+        let options = AgentOptions {
+            use_hippocampus: false,
+            ..Default::default()
+        };
+        let manager = ConversationManager::new(Duration::from_millis(20));
+        let callback = telegram_process_callback(client, agent, settings, options);
+
+        manager
+            .add_message(100, 7, "first question", None, Some(callback.clone()))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), llm.first_started.notified())
+            .await
+            .unwrap();
+        // A second user message arrives while the first turn is still running.
+        manager
+            .add_message(100, 7, "second question", None, Some(callback))
+            .await;
+        llm.release_first.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if llm.requests.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                    && !manager.is_processing(100).await
+                    && !manager.is_debouncing(100).await
+                    && manager.pending_count(100).await == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let sent = telegram.sent_messages.lock().await.clone();
+        assert_eq!(
+            sent,
+            vec!["first reply".to_string(), "second reply".to_string()]
+        );
     }
 
     #[tokio::test]

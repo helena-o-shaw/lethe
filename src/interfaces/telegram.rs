@@ -93,6 +93,7 @@ pub type FirstUserLockCallback = Arc<dyn Fn(i64) + Send + Sync>;
 #[derive(Clone)]
 pub struct TelegramClient {
     token: String,
+    api_base: String,
     // Interior-mutable so the allowlist can be set at runtime — specifically the
     // "lock to the first user who messages" flow used by the hosted runtime.
     allowed_user_ids: Arc<Mutex<Vec<i64>>>,
@@ -113,12 +114,23 @@ impl TelegramClient {
         }
         Ok(Self {
             token,
+            api_base: "https://api.telegram.org".to_string(),
             allowed_user_ids: Arc::new(Mutex::new(allowed_user_ids)),
             lock_on_first: false,
             on_lock: None,
             http: reqwest::Client::new(),
             sent_messages: Arc::new(Mutex::new(SentMessageLog::default())),
         })
+    }
+
+    /// Override the Bot API base URL. Used by tests and local Bot API servers.
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        let api_base = api_base.into();
+        let trimmed = api_base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            self.api_base = trimmed.to_string();
+        }
+        self
     }
 
     /// Enable "lock to the first user who messages" mode: when no allowlist is
@@ -379,8 +391,8 @@ impl TelegramClient {
         let bytes = self
             .http
             .get(format!(
-                "https://api.telegram.org/file/bot{}/{}",
-                self.token, file_path
+                "{}/file/bot{}/{}",
+                self.api_base, self.token, file_path
             ))
             .send()
             .await?
@@ -391,7 +403,7 @@ impl TelegramClient {
     }
 
     fn method_url(&self, method: &str) -> String {
-        format!("https://api.telegram.org/bot{}/{}", self.token, method)
+        format!("{}/bot{}/{}", self.api_base, self.token, method)
     }
 }
 
