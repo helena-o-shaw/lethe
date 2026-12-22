@@ -201,7 +201,7 @@ impl OpenAiOAuthClient {
                 .ok_or_else(|| anyhow!("OpenAI OAuth access token is missing"))?;
             (access, tokens.account_id.clone())
         };
-        let body = openai_responses_body(model, request, options);
+        let body = openai_responses_body(model, request, options)?;
         let request_log = json!({
             "auth": "openai_oauth",
             "endpoint": OPENAI_RESPONSES_URL,
@@ -334,7 +334,7 @@ impl OpenAiOAuthClient {
                 .ok_or_else(|| anyhow!("OpenAI OAuth access token is missing"))?;
             (access, tokens.account_id.clone())
         };
-        let body = openai_responses_body(model, request, options);
+        let body = openai_responses_body(model, request, options)?;
         let mut headers = openai_oauth_headers(&access_token, account_id.as_deref());
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
 
@@ -605,6 +605,7 @@ fn build_user_agent() -> String {
 // --- Body shaping ------------------------------------------------------------
 
 const OPENAI_OAUTH_MAX_BODY_BYTES: usize = 500_000;
+pub(crate) const INTERNAL_USER_NUDGE_MARKER: &str = "lethe_internal_user_nudge";
 
 fn openai_body_size_bytes(body: &Value) -> usize {
     serde_json::to_vec(body)
@@ -612,29 +613,44 @@ fn openai_body_size_bytes(body: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn trim_openai_input_items(body: &mut Value) {
+fn trim_openai_input_items(body: &mut Value, user_boundaries: &[usize]) -> Result<()> {
+    let mut boundaries = user_boundaries.iter().copied().filter(|&index| index > 0);
+    let mut removed = 0;
     loop {
-        let needs_leading_trim = body
-            .get("input")
-            .and_then(Value::as_array)
-            .and_then(|input| input.first())
-            .is_some_and(|item| item.get("role").is_none());
-        let too_large = openai_body_size_bytes(body) > OPENAI_OAUTH_MAX_BODY_BYTES;
-        if !needs_leading_trim && !too_large {
-            break;
+        let body_bytes = openai_body_size_bytes(body);
+        if body_bytes <= OPENAI_OAUTH_MAX_BODY_BYTES {
+            return Ok(());
         }
-
-        let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
-            break;
+        let tool_bytes = body.get("tools").map_or(0, openai_body_size_bytes);
+        let input = body
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("OpenAI OAuth body has no input array"))?;
+        // Boundaries come from source messages; a generated tool image also
+        // serializes as role=user but belongs to its preceding tool exchange.
+        let Some(next_user) = boundaries.next() else {
+            let input_bytes = serde_json::to_vec(input).map_or(usize::MAX, |bytes| bytes.len());
+            return Err(anyhow!(
+                "OpenAI OAuth body exceeds byte budget: body={body_bytes} bytes, input={input_bytes} bytes, tools={tool_bytes} bytes, other={} bytes, limit={OPENAI_OAUTH_MAX_BODY_BYTES} bytes",
+                body_bytes
+                    .saturating_sub(input_bytes)
+                    .saturating_sub(tool_bytes)
+            ));
         };
-        if input.len() <= 1 {
-            break;
+        let cut = next_user.saturating_sub(removed);
+        if cut == 0 || cut > input.len() {
+            return Err(anyhow!("OpenAI OAuth input has no removable earlier turn"));
         }
-        input.remove(0);
+        input.drain(..cut);
+        removed = next_user;
     }
 }
 
-fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptions) -> Value {
+fn openai_responses_body(
+    model: &str,
+    request: ChatRequest,
+    _options: &ChatOptions,
+) -> Result<Value> {
     // System → instructions; everything else → typed input items.
     // max_tokens is intentionally not forwarded — the Codex endpoint
     // rejects token-limit params.
@@ -645,6 +661,7 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
         instructions_parts.push(system.trim().to_string());
     }
     let mut input_items: Vec<Value> = Vec::new();
+    let mut user_boundaries = Vec::new();
     for message in request.messages {
         match message.role {
             ChatRole::System => {
@@ -655,7 +672,25 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
                     }
                 }
             }
-            ChatRole::User => input_items.extend(openai_user_input_items(message.content)),
+            ChatRole::User => {
+                let marked = message.content.clone().into_parts().iter().any(|part| {
+                    matches!(
+                        part,
+                        ContentPart::Custom(custom)
+                            if matches!(
+                                custom.typ(),
+                                Some("lethe_tool_image_view") | Some(INTERNAL_USER_NUDGE_MARKER)
+                            )
+                    )
+                });
+                let items = openai_user_input_items(message.content);
+                let starts_with_user_item =
+                    items.first().and_then(|item| item["role"].as_str()) == Some("user");
+                if starts_with_user_item && !marked {
+                    user_boundaries.push(input_items.len());
+                }
+                input_items.extend(items);
+            }
             ChatRole::Assistant => {
                 input_items.extend(openai_assistant_input_items(message.content));
             }
@@ -683,14 +718,55 @@ fn openai_responses_body(model: &str, request: ChatRequest, _options: &ChatOptio
         "store": false,
         "stream": true,
     });
-    trim_openai_input_items(&mut body);
     if let Some(tools) = request.tools
         && !tools.is_empty()
     {
         let tools_json: Vec<Value> = tools.into_iter().map(openai_tool_schema).collect();
         body["tools"] = Value::Array(tools_json);
     }
-    body
+    validate_openai_tool_pairs(&body)?;
+    trim_openai_input_items(&mut body, &user_boundaries)?;
+    validate_openai_tool_pairs(&body)?;
+    Ok(body)
+}
+
+fn validate_openai_tool_pairs(body: &Value) -> Result<()> {
+    let mut calls = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in body["input"].as_array().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let id = item["call_id"].as_str().unwrap_or("");
+                if id.trim().is_empty() {
+                    return Err(anyhow!("OpenAI OAuth tool call has empty call ID"));
+                }
+                if !seen.insert(id.to_string()) {
+                    return Err(anyhow!("OpenAI OAuth duplicate tool call ID"));
+                }
+                calls.insert(id.to_string());
+            }
+            Some("function_call_output") => {
+                let id = item["call_id"].as_str().unwrap_or("");
+                if id.trim().is_empty() {
+                    return Err(anyhow!("OpenAI OAuth tool result has empty call ID"));
+                }
+                if !calls.remove(id) {
+                    return Err(anyhow!(
+                        "OpenAI OAuth tool result has no preceding matching call"
+                    ));
+                }
+            }
+            _ => {
+                if !calls.is_empty() {
+                    return Err(anyhow!(
+                        "OpenAI OAuth tool calls missing results before next message"
+                    ));
+                }
+            }
+        }
+    }
+    // Pending calls at the end are valid when constructing a request mid-turn.
+    Ok(())
 }
 
 fn openai_user_input_items(content: MessageContent) -> Vec<Value> {
@@ -757,14 +833,9 @@ fn openai_assistant_input_items(content: MessageContent) -> Vec<Value> {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                let call_id = if call.call_id.is_empty() {
-                    format!("call_{}", short_uuid())
-                } else {
-                    call.call_id
-                };
                 tool_items.push(json!({
                     "type": "function_call",
-                    "call_id": call_id,
+                    "call_id": call.call_id,
                     "name": call.fn_name,
                     "arguments": arguments,
                 }));
@@ -1687,7 +1758,8 @@ mod tests {
 
     #[test]
     fn body_extracts_instructions_and_input_items() {
-        let body = openai_responses_body("gpt-5.2", make_request(), &ChatOptions::default());
+        let body =
+            openai_responses_body("gpt-5.2", make_request(), &ChatOptions::default()).unwrap();
         assert_eq!(body["instructions"], json!("be precise"));
         assert_eq!(body["store"], json!(false));
         assert_eq!(body["stream"], json!(true));
@@ -1714,7 +1786,7 @@ mod tests {
             .map(|idx| ChatMessage::user(format!("msg-{idx}:{huge}")))
             .collect::<Vec<_>>();
         let req = ChatRequest::new(messages);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let body_bytes = serde_json::to_vec(&body).unwrap().len();
         let input = body["input"].as_array().unwrap();
         assert!(body_bytes <= OPENAI_OAUTH_MAX_BODY_BYTES);
@@ -1736,14 +1808,14 @@ mod tests {
     #[test]
     fn body_falls_back_to_default_instructions_when_no_system() {
         let req = ChatRequest::new(vec![ChatMessage::user("hi")]);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         assert_eq!(body["instructions"], json!(DEFAULT_INSTRUCTIONS));
     }
 
     #[test]
     fn body_inserts_placeholder_when_input_is_empty() {
         let req = ChatRequest::new(vec![ChatMessage::system("only system")]);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], json!("user"));
@@ -1751,47 +1823,327 @@ mod tests {
     }
 
     #[test]
-    fn assistant_tool_call_becomes_flat_function_call_item() {
-        let mut req = ChatRequest::new(vec![]);
-        let parts = vec![
-            ContentPart::Text("calling now".to_string()),
-            ContentPart::ToolCall(ToolCall {
-                call_id: "abc".to_string(),
-                fn_name: "lookup".to_string(),
-                fn_arguments: json!({"q": "x"}),
-                thought_signatures: None,
-            }),
-        ];
-        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(parts)));
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+    fn tool_only_assistant_keeps_complete_parallel_exchange() {
+        use genai::chat::ToolResponse;
+        let calls: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                ContentPart::ToolCall(ToolCall {
+                    call_id: id.to_string(),
+                    fn_name: "lookup".to_string(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                })
+            })
+            .collect();
+        let mut req = ChatRequest::new(vec![ChatMessage::user("find both")]);
+        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(calls)));
+        for id in ["a", "b"] {
+            req = req.append_message(ChatMessage::from(ToolResponse::new(id, "found")));
+        }
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
-        assert_eq!(input.len(), 2, "assistant text + function_call → 2 items");
-        assert_eq!(input[0]["role"], json!("assistant"));
+        assert_eq!(input.len(), 5);
         assert_eq!(input[1]["type"], json!("function_call"));
-        assert_eq!(input[1]["call_id"], json!("abc"));
-        assert_eq!(input[1]["name"], json!("lookup"));
-        // arguments must be a JSON string (Codex expects serialized JSON)
-        assert!(input[1]["arguments"].is_string());
+        assert_eq!(input[4]["type"], json!("function_call_output"));
     }
 
     #[test]
-    fn tool_role_message_becomes_function_call_output() {
+    fn assistant_text_and_call_keeps_result() {
         use genai::chat::ToolResponse;
-        let mut req = ChatRequest::new(vec![]);
-        let message = ChatMessage {
-            role: ChatRole::Tool,
-            content: MessageContent::from_parts(vec![ContentPart::ToolResponse(
-                ToolResponse::new("abc".to_string(), "{\"ok\":true}".to_string()),
-            )]),
-            options: None,
+        let parts = vec![
+            ContentPart::Text("checking".into()),
+            ContentPart::ToolCall(ToolCall {
+                call_id: "abc".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({"q":"x"}),
+                thought_signatures: None,
+            }),
+        ];
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("find x"),
+            ChatMessage::assistant(MessageContent::from_parts(parts)),
+            ChatMessage::from(ToolResponse::new("abc", "found")),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1]["role"], json!("assistant"));
+        assert_eq!(input[2]["call_id"], json!("abc"));
+        assert_eq!(input[2]["name"], json!("lookup"));
+        assert_eq!(input[2]["arguments"], json!(r#"{"q":"x"}"#));
+        assert_eq!(input[3]["call_id"], json!("abc"));
+        assert_eq!(input[3]["output"], json!("found"));
+    }
+
+    #[test]
+    fn standalone_call_and_output_conversion_preserves_fields() {
+        let call =
+            openai_assistant_input_items(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "abc".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({"q":"x"}),
+                    thought_signatures: None,
+                },
+            )]));
+        assert_eq!(call[0]["call_id"], json!("abc"));
+        assert_eq!(call[0]["name"], json!("lookup"));
+        assert_eq!(call[0]["arguments"], json!(r#"{"q":"x"}"#));
+        let output = openai_tool_result_input_items(MessageContent::from_parts(vec![
+            ContentPart::ToolResponse(genai::chat::ToolResponse::new("abc", "found")),
+        ]));
+        assert_eq!(output[0]["call_id"], json!("abc"));
+        assert_eq!(output[0]["output"], json!("found"));
+    }
+
+    #[test]
+    fn duplicate_and_empty_call_ids_are_rejected() {
+        let call = |id: &str| {
+            ContentPart::ToolCall(ToolCall {
+                call_id: id.into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            })
         };
-        req = req.append_message(message);
-        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default());
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A"), call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("first"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+            ChatMessage::user("second"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![call("A")])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", "done")),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::assistant(MessageContent::from_parts(
+            vec![call("")],
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::from(genai::chat::ToolResponse::new(
+            "", "done",
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+    }
+
+    #[test]
+    fn pending_call_is_valid_only_at_end() {
+        let pending = || {
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )]))
+        };
+        let req = ChatRequest::new(vec![ChatMessage::user("go"), pending()]);
+        assert!(openai_responses_body("gpt-5.2", req, &ChatOptions::default()).is_ok());
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            pending(),
+            ChatMessage::user("next"),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("missing results")
+        );
+    }
+
+    #[test]
+    fn body_trim_does_not_start_at_tool_image_user_item() {
+        let huge = "x".repeat(260_000);
+        let image = ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text("[Image from chart.png]".into()),
+            ContentPart::from_binary_base64("image/png", "aGVsbG8=", None),
+            ContentPart::Custom(genai::chat::CustomPart {
+                model_iden: None,
+                data: json!({"type":"lethe_tool_image_view"}),
+            }),
+        ]));
+        let req = ChatRequest::new(vec![
+            ChatMessage::user(huge.clone()),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+            ChatMessage::from(genai::chat::ToolResponse::new("A", huge)),
+            image,
+            ChatMessage::user("current"),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], json!("function_call_output"));
-        assert_eq!(input[0]["call_id"], json!("abc"));
-        assert_eq!(input[0]["output"], json!("{\"ok\":true}"));
+        assert_eq!(input[0]["content"][0]["text"], json!("current"));
+    }
+
+    fn internal_nudge(text: &str) -> ChatMessage {
+        ChatMessage::user(MessageContent::from_parts(vec![
+            ContentPart::Text(text.to_string()),
+            ContentPart::Custom(genai::chat::CustomPart {
+                model_iden: None,
+                data: json!({"type": INTERNAL_USER_NUDGE_MARKER}),
+            }),
+        ]))
+    }
+
+    #[test]
+    fn empty_user_message_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let call = || {
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )]))
+        };
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("x".repeat(520_000)),
+            call(),
+            ChatMessage::user(""),
+            ChatMessage::from(ToolResponse::new("A", "ok")),
+            ChatMessage::user("current"),
+        ]);
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["role"], json!("user"));
+        assert_eq!(input[0]["content"][0]["text"], json!("current"));
+
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current"),
+            call(),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            ChatMessage::user(""),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn internal_nudge_is_not_a_trim_boundary() {
+        use genai::chat::ToolResponse;
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("current question"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "A".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+            ChatMessage::from(ToolResponse::new("A", "x".repeat(520_000))),
+            internal_nudge("[WRAP UP: respond now]"),
+        ]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn whitespace_only_call_ids_are_rejected() {
+        let req = ChatRequest::new(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                ToolCall {
+                    call_id: "   ".into(),
+                    fn_name: "lookup".into(),
+                    fn_arguments: json!({}),
+                    thought_signatures: None,
+                },
+            )])),
+        ]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+        let req = ChatRequest::new(vec![ChatMessage::from(genai::chat::ToolResponse::new(
+            " \t ", "done",
+        ))]);
+        assert!(
+            openai_responses_body("gpt-5.2", req, &ChatOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("empty call ID")
+        );
+    }
+
+    #[test]
+    fn orphan_result_is_rejected() {
+        use genai::chat::ToolResponse;
+        let req = ChatRequest::new(vec![ChatMessage::from(ToolResponse::new("abc", "found"))]);
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("no preceding matching call"));
+    }
+
+    #[test]
+    fn body_includes_tool_schemas_and_rejects_oversized_current_cycle() {
+        let mut req = ChatRequest::new(vec![ChatMessage::user("latest")]);
+        req = req.append_tool(
+            Tool::new("huge").with_description("y".repeat(OPENAI_OAUTH_MAX_BODY_BYTES)),
+        );
+        let error = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("byte budget"));
+    }
+
+    #[test]
+    fn body_trims_old_cycle_without_splitting_tool_exchange() {
+        use genai::chat::ToolResponse;
+        let huge = "é".repeat(130_000);
+        let mut req = ChatRequest::new(vec![ChatMessage::user(huge.clone())]);
+        req = req.append_message(ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ToolCall(ToolCall {
+                call_id: "old".into(),
+                fn_name: "lookup".into(),
+                fn_arguments: json!({}),
+                thought_signatures: None,
+            }),
+        ])));
+        req = req.append_message(ChatMessage::from(ToolResponse::new("old", huge)));
+        req = req.append_message(ChatMessage::user("latest"));
+        let body = openai_responses_body("gpt-5.2", req, &ChatOptions::default()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["content"][0]["text"], json!("latest"));
+        assert!(openai_body_size_bytes(&body) <= OPENAI_OAUTH_MAX_BODY_BYTES);
     }
 
     #[test]
