@@ -2372,8 +2372,12 @@ mod tests {
         assert_eq!(images.len(), 1);
 
         let message = image_view_message(images[0].clone());
-        assert_eq!(message.content.parts().len(), 2);
+        assert_eq!(message.content.parts().len(), 3);
         assert!(message.content.parts()[1].is_image());
+        assert!(matches!(
+            &message.content.parts()[2],
+            genai::chat::ContentPart::Custom(custom) if custom.typ() == Some("lethe_tool_image_view")
+        ));
     }
 
     #[test]
@@ -2474,7 +2478,11 @@ mod tests {
         let request = crate::llm::build_chat_request(messages);
         for (index, message) in request.messages.iter().enumerate() {
             assert!(
-                message.options.as_ref().and_then(|o| o.cache_control.as_ref()).is_none(),
+                message
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.cache_control.as_ref())
+                    .is_none(),
                 "message {index} must stay unmarked — Moonshot caches automatically"
             );
         }
