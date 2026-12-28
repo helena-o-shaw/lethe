@@ -363,14 +363,8 @@ impl ConversationManager {
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        let update_id = context
-                            .metadata
-                            .get("update_id")
-                            .and_then(Value::as_i64);
-                        let message_id = context
-                            .metadata
-                            .get("message_id")
-                            .and_then(Value::as_i64);
+                        let update_id = context.metadata.get("update_id").and_then(Value::as_i64);
+                        let message_id = context.metadata.get("message_id").and_then(Value::as_i64);
                         tracing::warn!(
                             chat_id,
                             turn_id = %context.turn_id,

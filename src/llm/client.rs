@@ -950,15 +950,33 @@ fn looks_like_transport(text: &str) -> bool {
 }
 
 fn looks_like_unavailable(text: &str) -> bool {
-    ["'500'", "'502'", "'503'", "'504'", "internal server error", "bad gateway", "service unavailable", "gateway timeout", "overloaded", "server_error"]
-        .iter()
-        .any(|needle| text.contains(needle))
+    [
+        "'500'",
+        "'502'",
+        "'503'",
+        "'504'",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "overloaded",
+        "server_error",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 fn looks_like_provider_rejected(text: &str) -> bool {
-    ["'400'", "'413'", "'422'", "400 bad request", "422 unprocessable", "invalid request"]
-        .iter()
-        .any(|needle| text.contains(needle))
+    [
+        "'400'",
+        "'413'",
+        "'422'",
+        "400 bad request",
+        "422 unprocessable",
+        "invalid request",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 #[derive(Clone)]
@@ -1926,7 +1944,10 @@ fn anthropic_request_body(model: &str, request: ChatRequest, options: &ChatOptio
                 // apply_cache_markers in agent.rs survive the OAuth path.
                 // Without this every heartbeat re-pays the full system
                 // prompt as fresh input.
-                let cache = message.options.as_ref().and_then(|o| o.cache_control.as_ref());
+                let cache = message
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.cache_control.as_ref());
                 let prev_len = system_blocks.len();
                 for text in message.content.texts() {
                     if !text.trim().is_empty() {
@@ -2108,7 +2129,10 @@ fn anthropic_assistant_content(content: MessageContent) -> Vec<Value> {
                     for signature in signatures {
                         if let Some(raw) = signature.strip_prefix("anthropic-thinking:")
                             && let Ok(block) = serde_json::from_str::<Value>(raw)
-                            && matches!(block.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking"))
+                            && matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("thinking" | "redacted_thinking")
+                            )
                         {
                             blocks.push(block);
                         }
@@ -2434,14 +2458,21 @@ impl AnthropicStreamState {
                     }
                     "thinking_delta" => {
                         if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
-                            let previous = block.get("thinking").and_then(Value::as_str).unwrap_or_default();
-                            let next = delta.get("thinking").and_then(Value::as_str).unwrap_or_default();
+                            let previous = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let next = delta
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
                             block["thinking"] = Value::String(format!("{previous}{next}"));
                         }
                     }
                     "signature_delta" => {
                         if let StreamBlock::Thinking(block) = &mut self.blocks[index] {
-                            block["signature"] = delta.get("signature").cloned().unwrap_or(Value::Null);
+                            block["signature"] =
+                                delta.get("signature").cloned().unwrap_or(Value::Null);
                         }
                     }
                     _ => {}
@@ -2536,7 +2567,8 @@ impl AnthropicStreamState {
                         call_id: id,
                         fn_name: name,
                         fn_arguments,
-                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
+                        thought_signatures: (!pending_thinking.is_empty())
+                            .then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
             }
@@ -2588,7 +2620,8 @@ fn anthropic_response_to_chat_response(data: Value, requested_model: &str) -> Re
                         call_id,
                         fn_name,
                         fn_arguments,
-                        thought_signatures: (!pending_thinking.is_empty()).then(|| std::mem::take(&mut pending_thinking)),
+                        thought_signatures: (!pending_thinking.is_empty())
+                            .then(|| std::mem::take(&mut pending_thinking)),
                     }));
                 }
                 _ => {}
@@ -3027,9 +3060,7 @@ mod tests {
         }
     }
 
-    async fn start_scripted_llm_server(
-        responses: Vec<(String, String)>,
-    ) -> ScriptedLlmServer {
+    async fn start_scripted_llm_server(responses: Vec<(String, String)>) -> ScriptedLlmServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3294,7 +3325,10 @@ mod tests {
         .unwrap();
         let call = response.tool_calls()[0].clone();
         assert_eq!(call.thought_signatures.as_ref().unwrap().len(), 1);
-        let replay = anthropic_assistant_content(MessageContent::from_parts(vec![ContentPart::ToolCall(call)]));
+        let replay =
+            anthropic_assistant_content(MessageContent::from_parts(vec![ContentPart::ToolCall(
+                call,
+            )]));
         assert_eq!(replay[0], thinking);
         assert_eq!(replay[1]["type"], "tool_use");
     }
@@ -3308,8 +3342,12 @@ mod tests {
         state.apply(&json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}), &on_delta);
         state.apply(&json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}), &on_delta);
         let response = state.into_response();
-        let signature = &response.tool_calls()[0].thought_signatures.as_ref().unwrap()[0];
-        let block: Value = serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
+        let signature = &response.tool_calls()[0]
+            .thought_signatures
+            .as_ref()
+            .unwrap()[0];
+        let block: Value =
+            serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
         assert_eq!(block["signature"], "signed");
     }
 
@@ -3386,7 +3424,11 @@ mod tests {
         for model in ["openai/gpt-5-chat-latest", "openai/gpt-4o"] {
             let config = config_for(model, "");
             let target = router_target_for_model(model, &config).unwrap();
-            assert_eq!(target.adapter, AdapterKind::OpenAI, "{model} must stay on chat completions");
+            assert_eq!(
+                target.adapter,
+                AdapterKind::OpenAI,
+                "{model} must stay on chat completions"
+            );
         }
     }
 
@@ -3411,10 +3453,17 @@ mod tests {
     fn models_rejecting_sampling_parameters_drop_temperature() {
         let config = config_for("gpt-6-sol", "openai");
         for model in [
-            "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
-            "openai/gpt-6-sol", "openrouter/openai/gpt-6-sol", "opencode-go/gpt-6-luna",
-            "gpt-5.6-terra", "o3-mini",
-            "claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "openai/gpt-6-sol",
+            "openrouter/openai/gpt-6-sol",
+            "opencode-go/gpt-6-luna",
+            "gpt-5.6-terra",
+            "o3-mini",
+            "claude-opus-5-5",
+            "claude-fable-5-1",
+            "claude-sonnet-5",
             "openrouter/anthropic/claude-opus-5.5",
         ] {
             assert!(

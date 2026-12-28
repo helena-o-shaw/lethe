@@ -599,14 +599,9 @@ async fn send_telegram_message_with_trace(
     text: &str,
     trace: &TelegramSendTrace,
 ) -> Result<()> {
-    send_telegram_messages_with_delays(
-        client,
-        chat_id,
-        split_telegram_messages(text),
-        Some(trace),
-    )
-    .await
-    .map(|_| ())
+    send_telegram_messages_with_delays(client, chat_id, split_telegram_messages(text), Some(trace))
+        .await
+        .map(|_| ())
 }
 
 fn telegram_process_callback(
@@ -743,8 +738,13 @@ async fn handle_telegram_runtime_command(
 
     match command {
         TelegramRuntimeCommand::Start | TelegramRuntimeCommand::Help => {
-            send_telegram_message_with_trace(client, incoming.chat_id, &telegram_help_text(settings), &trace)
-                .await?;
+            send_telegram_message_with_trace(
+                client,
+                incoming.chat_id,
+                &telegram_help_text(settings),
+                &trace,
+            )
+            .await?;
         }
         TelegramRuntimeCommand::Status => {
             let mut status = telegram_status_text(agent, settings).await?;
