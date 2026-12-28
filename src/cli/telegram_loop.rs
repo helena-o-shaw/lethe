@@ -510,6 +510,8 @@ fn metadata_map_from_value(
 const OUT_OF_CREDITS_MESSAGE: &str = "You're out of credits. Top up to keep chatting with Lethe.";
 const TURN_FAILED_MESSAGE: &str =
     "I couldn't finish that reply because the model request failed. Please try again.";
+const HEARTBEAT_FAILED_MESSAGE: &str =
+    "I couldn't finish the heartbeat check because the model request failed. Please try again.";
 
 fn new_turn_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -799,22 +801,23 @@ async fn handle_telegram_runtime_command(
                     .await?;
                 }
                 Err(error) => {
+                    let error_class = classify_error(&error);
                     tracing::warn!(
                         turn_id = %trace.turn_id,
                         chat_id = incoming.chat_id,
                         update_id = incoming.update_id,
                         message_id = incoming.message_id,
                         source = %trace.source,
-                        error_class = classify_error(&error).as_str(),
+                        error_class = error_class.as_str(),
                         "telegram heartbeat command failed"
                     );
-                    send_telegram_message_with_trace(
-                        client,
-                        incoming.chat_id,
-                        &format!("Heartbeat failed: {error}"),
-                        &trace,
-                    )
-                    .await?;
+                    let notice = if error_class == ErrorClass::OutOfCredits {
+                        OUT_OF_CREDITS_MESSAGE
+                    } else {
+                        HEARTBEAT_FAILED_MESSAGE
+                    };
+                    send_telegram_message_with_trace(client, incoming.chat_id, notice, &trace)
+                        .await?;
                 }
             }
         }
@@ -2125,18 +2128,26 @@ mod tests {
     }
 
     async fn start_mock_llm_stream_error() -> MockLlmServer {
+        start_mock_llm_stream_error_with_message("context_length_exceeded").await
+    }
+
+    async fn start_mock_llm_stream_error_with_message(message: &str) -> MockLlmServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let requests_clone = requests.clone();
+        let message = message.to_string();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let requests = requests_clone.clone();
+                let message = message.clone();
                 tokio::spawn(async move {
                     let _ = read_http_request(&mut stream).await;
                     requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let body = "data: {\"error\":{\"message\":\"context_length_exceeded\",\"type\":\"invalid_request_error\"}}\n\n";
-                    write_http_response(&mut stream, "text/event-stream", body).await;
+                    let body = format!(
+                        "data: {{\"error\":{{\"message\":\"{message}\",\"type\":\"invalid_request_error\"}}}}\n\n"
+                    );
+                    write_http_response(&mut stream, "text/event-stream", &body).await;
                 });
             }
         });
@@ -2259,6 +2270,67 @@ mod tests {
 
         let sent = telegram.sent_messages.lock().await.clone();
         assert_eq!(sent, vec![TURN_FAILED_MESSAGE.to_string()]);
+        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_failure_sends_a_safe_notice_without_provider_error_text() {
+        let telegram = start_mock_telegram().await;
+        let llm = start_mock_llm_stream_error_with_message(
+            "context_length_exceeded secret-provider-body https://internal.example?token=abc123",
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = lethe::config::test_settings(tmp.path());
+        settings.llm.llm_model = "test-model".to_string();
+        settings.llm.llm_model_aux = "test-model".to_string();
+        settings.llm.llm_provider = "openai".to_string();
+        settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
+        settings.telegram.bot_token = "test-token".to_string();
+        settings.background.actors_enabled = false;
+        settings.background.hippocampus_enabled = false;
+        settings.background.curator_enabled = false;
+        settings.background.heartbeat_enabled = false;
+        settings.background.debounce_seconds = 0.02;
+
+        let agent = Agent::from_settings(settings.clone()).unwrap();
+        let client = TelegramClient::new("test-token", vec![7])
+            .unwrap()
+            .with_api_base(telegram.base_url.clone());
+        let options = AgentOptions {
+            use_hippocampus: false,
+            ..Default::default()
+        };
+        let incoming = IncomingTelegramText {
+            update_id: 501,
+            chat_id: 100,
+            user_id: 7,
+            message_id: 601,
+            text: "/heartbeat".to_string(),
+        };
+
+        let handled =
+            handle_telegram_runtime_command(&client, &agent, &settings, &incoming, &options, None)
+                .await
+                .unwrap();
+        assert!(handled);
+
+        let sent = telegram.sent_messages.lock().await.clone();
+        assert_eq!(
+            sent,
+            vec![
+                "Triggering brainstem tick...".to_string(),
+                HEARTBEAT_FAILED_MESSAGE.to_string(),
+            ]
+        );
+        assert!(
+            sent.iter()
+                .all(|message| !message.contains("secret-provider-body")
+                    && !message.contains("internal.example")),
+            "provider error text must not reach the user"
+        );
         assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

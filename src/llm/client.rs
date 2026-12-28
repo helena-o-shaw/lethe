@@ -469,16 +469,17 @@ impl LlmRouter {
                 let error = anyhow::Error::new(error).context(format!(
                     "LLM streaming chat request failed for model {model}"
                 ));
+                let error_class = classify_error(&error);
                 tracing::warn!(
                     model = %model,
-                    error_class = classify_error(&error).as_str(),
+                    error_class = error_class.as_str(),
                     "LLM stream request failed before streaming; retrying without streaming"
                 );
                 log_llm_interaction(
                     "chat_stream_error",
                     model,
                     request_log,
-                    json!({ "ok": false, "error": format!("{error:#}") }),
+                    json!({ "ok": false, "error_class": error_class.as_str() }),
                 );
                 let response = self.exec_chat_request_with_model(request, model).await?;
                 if let Some(text) = response.first_text() {
@@ -539,7 +540,6 @@ impl LlmRouter {
                 json!({
                     "ok": false,
                     "error_class": error_class.as_str(),
-                    "error": format!("{error:#}"),
                 }),
             );
             // genai builds its HTTP/SSE stream lazily, so errors such as 429,
@@ -664,12 +664,13 @@ impl LlmRouter {
                     let retryable = genai_error_is_retryable(&error);
                     let error = anyhow::Error::new(error)
                         .context(format!("LLM chat request failed for model {model}"));
+                    let error_class = classify_error(&error);
                     if retryable && attempt + 1 < GENAI_MAX_ATTEMPTS {
                         let wait = genai_retry_backoff(attempt);
                         tracing::warn!(
                             attempt = attempt + 1,
                             wait_ms = wait.as_millis() as u64,
-                            error = %format!("{error:#}"),
+                            error_class = error_class.as_str(),
                             "retryable LLM error — backing off and retrying"
                         );
                         last_error = Some(error);
@@ -680,7 +681,7 @@ impl LlmRouter {
                         "chat_error",
                         model,
                         request_log.clone(),
-                        json!({ "ok": false, "error": format!("{error:#}") }),
+                        json!({ "ok": false, "error_class": error_class.as_str() }),
                     );
                     return Err(error);
                 }
