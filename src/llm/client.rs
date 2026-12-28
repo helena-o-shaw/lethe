@@ -469,6 +469,11 @@ impl LlmRouter {
                 let error = anyhow::Error::new(error).context(format!(
                     "LLM streaming chat request failed for model {model}"
                 ));
+                tracing::warn!(
+                    model = %model,
+                    error_class = classify_error(&error).as_str(),
+                    "LLM stream request failed before streaming; retrying without streaming"
+                );
                 log_llm_interaction(
                     "chat_stream_error",
                     model,
@@ -489,10 +494,12 @@ impl LlmRouter {
         let mut captured_usage: Option<Usage> = None;
         let mut reasoning_content: Option<String> = None;
         let mut stream_error: Option<anyhow::Error> = None;
+        let mut emitted_text_delta = false;
         while let Some(event) = stream.next().await {
             match event {
                 Ok(ChatStreamEvent::Chunk(chunk)) => {
                     if !chunk.content.is_empty() {
+                        emitted_text_delta = true;
                         on_delta(&chunk.content);
                     }
                 }
@@ -515,8 +522,6 @@ impl LlmRouter {
                 // recovered from the captured content at End.
                 Ok(_) => {}
                 Err(error) => {
-                    // Mid-stream failure: some deltas may already be on screen, so
-                    // we don't retry (that would duplicate text) — surface the error.
                     stream_error = Some(anyhow::Error::new(error).context(format!(
                         "LLM streaming chat request failed for model {model}"
                     )));
@@ -526,11 +531,47 @@ impl LlmRouter {
         }
 
         if let Some(error) = stream_error {
+            let error_class = classify_error(&error);
             log_llm_interaction(
                 "chat_stream_error",
                 model,
                 request_log,
-                json!({ "ok": false, "error": format!("{error:#}") }),
+                json!({
+                    "ok": false,
+                    "error_class": error_class.as_str(),
+                    "error": format!("{error:#}"),
+                }),
+            );
+            // genai builds its HTTP/SSE stream lazily, so errors such as 429,
+            // 5xx, connection drops and provider error frames arrive after
+            // `exec_chat_stream` already returned Ok. If no assistant text has
+            // reached the caller yet, retrying without streaming is safe and
+            // must not lose the turn. Once text was emitted, keep it single:
+            // surface the error instead of duplicating visible output.
+            let fallback_safe = !emitted_text_delta
+                && !matches!(
+                    error_class,
+                    ErrorClass::OutOfCredits
+                        | ErrorClass::Auth
+                        | ErrorClass::ContextLength
+                        | ErrorClass::ProviderRejected
+                );
+            if fallback_safe {
+                tracing::warn!(
+                    model = %model,
+                    error_class = error_class.as_str(),
+                    "LLM stream failed before any text; retrying without streaming"
+                );
+                let response = self.exec_chat_request_with_model(request, model).await?;
+                if let Some(text) = response.first_text() {
+                    on_delta(text);
+                }
+                return Ok(response);
+            }
+            tracing::warn!(
+                model = %model,
+                error_class = error_class.as_str(),
+                "LLM stream failed mid-response"
             );
             return Err(error);
         }
@@ -707,6 +748,219 @@ fn genai_retry_backoff(attempt: u32) -> Duration {
     Duration::from_millis((secs * 1000).min(4000))
 }
 
+/// Safe, content-free error classes for diagnostics and routing decisions.
+/// Use these in logs instead of raw error strings: provider errors can echo
+/// request bodies, URLs, tokens or tool arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorClass {
+    OutOfCredits,
+    RateLimited,
+    Auth,
+    ContextLength,
+    Timeout,
+    Transport,
+    StreamIncomplete,
+    StreamError,
+    ProviderUnavailable,
+    ProviderRejected,
+    Unknown,
+}
+
+impl ErrorClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfCredits => "out_of_credits",
+            Self::RateLimited => "rate_limited",
+            Self::Auth => "auth",
+            Self::ContextLength => "context_length",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::StreamIncomplete => "stream_incomplete",
+            Self::StreamError => "stream_error",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderRejected => "provider_rejected",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify an error chain without exposing its text in diagnostics.
+pub fn classify_error(error: &anyhow::Error) -> ErrorClass {
+    for cause in error.chain() {
+        if let Some(genai_error) = cause.downcast_ref::<genai::Error>() {
+            let class = class_from_genai_error(genai_error);
+            if class != ErrorClass::Unknown {
+                return class;
+            }
+        }
+    }
+    let text = format!("{error:#}").to_ascii_lowercase();
+    class_from_text(&text)
+}
+
+fn class_from_genai_error(error: &genai::Error) -> ErrorClass {
+    match error {
+        genai::Error::HttpError { status, body, .. } => {
+            let code = status.as_u16();
+            if code == 402 {
+                return ErrorClass::OutOfCredits;
+            }
+            if code == 429 {
+                return ErrorClass::RateLimited;
+            }
+            if matches!(code, 401 | 403) {
+                return ErrorClass::Auth;
+            }
+            if code == 408 {
+                return ErrorClass::Timeout;
+            }
+            if (400..500).contains(&code) {
+                let body = body.to_ascii_lowercase();
+                if looks_like_context_length(&body) {
+                    return ErrorClass::ContextLength;
+                }
+                return ErrorClass::ProviderRejected;
+            }
+            if (500..600).contains(&code) {
+                return ErrorClass::ProviderUnavailable;
+            }
+            ErrorClass::Unknown
+        }
+        genai::Error::ChatResponse { body, .. } => {
+            let body = body.to_string().to_ascii_lowercase();
+            if looks_like_out_of_credits(&body) {
+                ErrorClass::OutOfCredits
+            } else if looks_like_context_length(&body) {
+                ErrorClass::ContextLength
+            } else if looks_like_rate_limit(&body) {
+                ErrorClass::RateLimited
+            } else if looks_like_auth(&body) {
+                ErrorClass::Auth
+            } else if looks_like_unavailable(&body) {
+                ErrorClass::ProviderUnavailable
+            } else if looks_like_timeout(&body) {
+                ErrorClass::Timeout
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        genai::Error::WebStream { cause, .. } => {
+            let cause = cause.to_ascii_lowercase();
+            if looks_like_timeout(&cause) {
+                ErrorClass::Timeout
+            } else if looks_like_transport(&cause) {
+                ErrorClass::Transport
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        genai::Error::StreamParse { serde_error, .. } => {
+            let message = serde_error.to_string().to_ascii_lowercase();
+            if looks_like_context_length(&message) {
+                ErrorClass::ContextLength
+            } else if looks_like_rate_limit(&message) {
+                ErrorClass::RateLimited
+            } else if looks_like_auth(&message) {
+                ErrorClass::Auth
+            } else if looks_like_unavailable(&message) {
+                ErrorClass::ProviderUnavailable
+            } else {
+                ErrorClass::StreamError
+            }
+        }
+        _ => ErrorClass::Unknown,
+    }
+}
+
+fn class_from_text(text: &str) -> ErrorClass {
+    if looks_like_out_of_credits(text) {
+        ErrorClass::OutOfCredits
+    } else if looks_like_context_length(text) {
+        ErrorClass::ContextLength
+    } else if looks_like_rate_limit(text) {
+        ErrorClass::RateLimited
+    } else if looks_like_auth(text) {
+        ErrorClass::Auth
+    } else if text.contains("ended before completion")
+        || text.contains("ended without a response")
+        || text.contains("missing result")
+    {
+        ErrorClass::StreamIncomplete
+    } else if looks_like_timeout(text) {
+        ErrorClass::Timeout
+    } else if looks_like_transport(text) {
+        ErrorClass::Transport
+    } else if text.contains("stream failed")
+        || text.contains("stream decode failed")
+        || text.contains("stream error")
+        || text.contains("web stream error")
+        || text.contains("failed to parse stream")
+    {
+        ErrorClass::StreamError
+    } else if looks_like_unavailable(text) {
+        ErrorClass::ProviderUnavailable
+    } else if looks_like_provider_rejected(text) {
+        ErrorClass::ProviderRejected
+    } else {
+        ErrorClass::Unknown
+    }
+}
+
+fn looks_like_out_of_credits(text: &str) -> bool {
+    text.contains("out of credits") || text.contains("402 payment required")
+}
+
+fn looks_like_context_length(text: &str) -> bool {
+    text.contains("context_length_exceeded")
+        || text.contains("context length")
+        || text.contains("maximum context")
+        || text.contains("too many tokens")
+}
+
+fn looks_like_rate_limit(text: &str) -> bool {
+    text.contains("429")
+        || text.contains("too many requests")
+        || text.contains("rate-limited")
+        || text.contains("rate limit")
+        || text.contains("rate_limit")
+}
+
+fn looks_like_auth(text: &str) -> bool {
+    text.contains("401")
+        || text.contains("403")
+        || text.contains("unauthorized")
+        || text.contains("forbidden")
+        || text.contains("invalid api key")
+        || text.contains("authentication failed")
+        || text.contains("invalid_grant")
+}
+
+fn looks_like_timeout(text: &str) -> bool {
+    text.contains("timed out") || text.contains("timeout") || text.contains("504 gateway")
+}
+
+fn looks_like_transport(text: &str) -> bool {
+    text.contains("connection reset")
+        || text.contains("connection closed")
+        || text.contains("connection refused")
+        || text.contains("error sending request")
+        || text.contains("dns error")
+        || text.contains("unexpected eof")
+        || text.contains("broken pipe")
+}
+
+fn looks_like_unavailable(text: &str) -> bool {
+    ["'500'", "'502'", "'503'", "'504'", "internal server error", "bad gateway", "service unavailable", "gateway timeout", "overloaded", "server_error"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+fn looks_like_provider_rejected(text: &str) -> bool {
+    ["'400'", "'413'", "'422'", "400 bad request", "422 unprocessable", "invalid request"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
 #[derive(Clone)]
 struct AnthropicOAuthClient {
     http: reqwest::Client,
@@ -816,14 +1070,21 @@ impl AnthropicOAuthClient {
         options: &ChatOptions,
         on_delta: DeltaCallback<'_>,
     ) -> Result<ChatResponse> {
+        let emitted_delta = std::sync::atomic::AtomicBool::new(false);
+        let track_delta = |chunk: &str| {
+            if !chunk.is_empty() {
+                emitted_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_delta(chunk);
+        };
         match self
-            .call_messages_stream(model, request.clone(), options, on_delta)
+            .call_messages_stream(model, request.clone(), options, &track_delta)
             .await
         {
             Ok(response) => Ok(response),
             Err(
                 AnthropicOAuthError::RateLimited { .. } | AnthropicOAuthError::Transient { .. },
-            ) => {
+            ) if !emitted_delta.load(std::sync::atomic::Ordering::Relaxed) => {
                 // Pre-stream failure (rate limit / network blip before we
                 // got bytes back) — let the non-streaming path retry and
                 // surface the full text in one delta.
@@ -1057,6 +1318,12 @@ impl AnthropicOAuthClient {
             if state.done {
                 break;
             }
+        }
+        if let Some(error) = state.error.take() {
+            return Err(anyhow!("Anthropic OAuth stream failed: {error}").into());
+        }
+        if !state.done {
+            return Err(anyhow!("Anthropic OAuth stream ended before completion").into());
         }
         Ok(state.into_response())
     }
@@ -2049,6 +2316,7 @@ struct AnthropicStreamState {
     blocks: Vec<StreamBlock>,
     usage: Usage,
     done: bool,
+    error: Option<String>,
 }
 
 enum StreamBlock {
@@ -2069,6 +2337,7 @@ impl AnthropicStreamState {
             blocks: Vec::new(),
             usage: Usage::default(),
             done: false,
+            error: None,
         }
     }
 
@@ -2185,7 +2454,15 @@ impl AnthropicStreamState {
             }
             "message_stop" => self.done = true,
             "error" => {
-                tracing::warn!(payload = %payload, "anthropic stream error frame");
+                let message = payload
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("message").and_then(Value::as_str))
+                    .unwrap_or("stream error");
+                self.error = Some(message.to_string());
+                self.done = true;
+                tracing::warn!("anthropic stream error frame");
             }
             _ => {}
         }
@@ -2677,6 +2954,200 @@ mod tests {
     }
 
     #[test]
+    fn error_classification_returns_safe_classes() {
+        let out_of_credits = anyhow::anyhow!("LLM streaming chat request failed")
+            .context("Status: 402 Payment Required Body: {\"message\":\"Out of credits\"}");
+        assert_eq!(classify_error(&out_of_credits), ErrorClass::OutOfCredits);
+
+        let context = anyhow::anyhow!("provider error")
+            .context("context_length_exceeded: maximum context length reached");
+        assert_eq!(classify_error(&context), ErrorClass::ContextLength);
+
+        let rate_limited = anyhow::anyhow!("HTTP 429 Too Many Requests");
+        assert_eq!(classify_error(&rate_limited), ErrorClass::RateLimited);
+
+        let incomplete = anyhow::anyhow!("OpenAI OAuth stream ended before completion");
+        assert_eq!(classify_error(&incomplete), ErrorClass::StreamIncomplete);
+    }
+
+    async fn read_test_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "http client closed before sending request headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        headers
+    }
+
+    async fn write_test_http_response(
+        stream: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    struct ScriptedLlmServer {
+        base_url: String,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for ScriptedLlmServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_scripted_llm_server(
+        responses: Vec<(String, String)>,
+    ) -> ScriptedLlmServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_clone = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = requests_clone.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let _ = read_test_http_request(&mut stream).await;
+                    let index = requests.fetch_add(1, Ordering::SeqCst);
+                    let (content_type, body) = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .cloned()
+                        .unwrap_or_else(|| ("application/json".to_string(), "{}".to_string()));
+                    write_test_http_response(&mut stream, &content_type, &body).await;
+                });
+            }
+        });
+        ScriptedLlmServer {
+            base_url: format!("http://{addr}/v1"),
+            requests,
+            task,
+        }
+    }
+
+    fn test_router_for_base(base_url: &str, model: &str) -> LlmRouter {
+        LlmRouter::new(LlmRouterConfig {
+            model: model.to_string(),
+            aux_model: String::new(),
+            tool_model: String::new(),
+            provider: "openai".to_string(),
+            api_base: base_url.to_string(),
+            max_output_tokens: 100,
+            temperature_millidegrees: 500,
+            auth: RouterAuth {
+                openai_api_key: "test-key".to_string(),
+                openrouter_api_key: String::new(),
+                opencode_go_api_key: String::new(),
+            },
+        })
+    }
+
+    fn chat_completion_json(text: &str) -> String {
+        json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_error_before_text_falls_back_to_non_streaming() {
+        let server = start_scripted_llm_server(vec![
+            (
+                "text/event-stream".to_string(),
+                "data: {\"error\":{\"message\":\"temporary upstream failure\",\"type\":\"server_error\"}}\n\n"
+                    .to_string(),
+            ),
+            ("application/json".to_string(), chat_completion_json("fallback reply")),
+        ])
+        .await;
+        let router = test_router_for_base(&server.base_url, "test-model");
+        let request = build_chat_request(vec![LlmMessage::user("hello")]);
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = deltas.clone();
+        let on_delta = move |chunk: &str| captured.lock().unwrap().push(chunk.to_string());
+
+        let response = router
+            .exec_chat_request_stream_with_model(request, "test-model", &on_delta, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.first_text(), Some("fallback reply"));
+        assert_eq!(*deltas.lock().unwrap(), vec!["fallback reply".to_string()]);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_error_after_text_is_not_retried() {
+        let server = start_scripted_llm_server(vec![
+            (
+                "text/event-stream".to_string(),
+                concat!(
+                    "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"error\":{\"message\":\"temporary upstream failure\",\"type\":\"server_error\"}}\n\n"
+                )
+                .to_string(),
+            ),
+            ("application/json".to_string(), chat_completion_json("duplicate"))
+        ])
+        .await;
+        let router = test_router_for_base(&server.base_url, "test-model");
+        let request = build_chat_request(vec![LlmMessage::user("hello")]);
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = deltas.clone();
+        let on_delta = move |chunk: &str| captured.lock().unwrap().push(chunk.to_string());
+
+        let error = router
+            .exec_chat_request_stream_with_model(request, "test-model", &on_delta, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(classify_error(&error), ErrorClass::ProviderUnavailable);
+        assert_eq!(*deltas.lock().unwrap(), vec!["partial".to_string()]);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn genai_http_error_retry_classification() {
         let mk = |code: u16| genai::Error::HttpError {
             status: reqwest::StatusCode::from_u16(code).unwrap(),
@@ -2840,6 +3311,18 @@ mod tests {
         let signature = &response.tool_calls()[0].thought_signatures.as_ref().unwrap()[0];
         let block: Value = serde_json::from_str(signature.strip_prefix("anthropic-thinking:").unwrap()).unwrap();
         assert_eq!(block["signature"], "signed");
+    }
+
+    #[test]
+    fn anthropic_stream_records_error_frame_as_failure() {
+        let mut state = AnthropicStreamState::new("claude-opus-5-5");
+        let on_delta = |_: &str| {};
+        state.apply(
+            &json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            &on_delta,
+        );
+        assert!(state.done);
+        assert_eq!(state.error.as_deref(), Some("Overloaded"));
     }
 
     #[test]

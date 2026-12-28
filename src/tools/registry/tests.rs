@@ -637,6 +637,7 @@ fn exposes_and_executes_telegram_tools_when_context_is_present() {
                 guard: Some(guard.clone()),
                 dry_run: true,
                 sent_messages: None,
+                trace: None,
             }),
             ..ToolRuntime::default()
         },

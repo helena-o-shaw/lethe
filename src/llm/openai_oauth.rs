@@ -169,12 +169,21 @@ impl OpenAiOAuthClient {
         options: &ChatOptions,
         on_delta: DeltaCallback<'_>,
     ) -> Result<ChatResponse> {
+        let emitted_delta = std::sync::atomic::AtomicBool::new(false);
+        let track_delta = |chunk: &str| {
+            if !chunk.is_empty() {
+                emitted_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_delta(chunk);
+        };
         match self
-            .call_messages_stream(model, request.clone(), options, on_delta)
+            .call_messages_stream(model, request.clone(), options, &track_delta)
             .await
         {
             Ok(response) => Ok(response),
-            Err(OpenAiOAuthError::RateLimited { .. } | OpenAiOAuthError::Transient { .. }) => {
+            Err(OpenAiOAuthError::RateLimited { .. } | OpenAiOAuthError::Transient { .. })
+                if !emitted_delta.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
                 let response = self.exec_chat_request(model, request, options).await?;
                 if let Some(text) = response.first_text() {
                     on_delta(text);

@@ -70,6 +70,7 @@ impl InterruptToken {
 
 #[derive(Clone, Debug)]
 pub struct ProcessContext {
+    pub turn_id: String,
     pub chat_id: i64,
     pub user_id: i64,
     pub message: String,
@@ -340,6 +341,7 @@ impl ConversationManager {
                     state.current_interrupt = Some(interrupt.clone());
                     state.interrupt_requested = false;
                     ProcessContext {
+                        turn_id: uuid::Uuid::new_v4().simple().to_string(),
                         chat_id: state.chat_id,
                         user_id: state.user_id,
                         message,
@@ -361,10 +363,32 @@ impl ConversationManager {
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        tracing::warn!(chat_id, error = ?error, "conversation processing callback failed");
+                        let update_id = context
+                            .metadata
+                            .get("update_id")
+                            .and_then(Value::as_i64);
+                        let message_id = context
+                            .metadata
+                            .get("message_id")
+                            .and_then(Value::as_i64);
+                        tracing::warn!(
+                            chat_id,
+                            turn_id = %context.turn_id,
+                            update_id,
+                            message_id,
+                            source = "telegram_conversation",
+                            error_class = crate::llm::classify_error(&error).as_str(),
+                            "conversation processing callback failed"
+                        );
                     }
                     Err(_panic) => {
-                        tracing::error!(chat_id, "conversation processing callback panicked");
+                        tracing::error!(
+                            chat_id,
+                            turn_id = %context.turn_id,
+                            source = "telegram_conversation",
+                            error_class = "panic",
+                            "conversation processing callback panicked"
+                        );
                     }
                 }
 

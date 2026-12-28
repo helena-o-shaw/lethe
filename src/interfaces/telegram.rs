@@ -87,6 +87,48 @@ impl SentMessageLog {
 
 pub type SharedSentMessageLog = Arc<Mutex<SentMessageLog>>;
 
+/// Safe correlation metadata for Telegram diagnostics. Never include message
+/// text, tool arguments, URLs or tokens in traced fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TelegramSendTrace {
+    pub turn_id: String,
+    pub source: String,
+    pub update_id: Option<i64>,
+    pub incoming_message_id: Option<i64>,
+}
+
+impl TelegramSendTrace {
+    pub fn new(turn_id: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            source: source.into(),
+            update_id: None,
+            incoming_message_id: None,
+        }
+    }
+
+    pub fn with_ids(mut self, update_id: Option<i64>, incoming_message_id: Option<i64>) -> Self {
+        self.update_id = update_id;
+        self.incoming_message_id = incoming_message_id;
+        self
+    }
+}
+
+/// Classify Telegram transport errors for safe diagnostics.
+pub fn telegram_error_class(error: &TelegramError) -> &'static str {
+    match error {
+        TelegramError::MissingToken => "missing_token",
+        TelegramError::Api(message) => match telegram_http_status(message) {
+            Some(429) => "rate_limited",
+            Some(500..=599) => "telegram_unavailable",
+            Some(400..=499) => "telegram_rejected",
+            _ => "telegram_api",
+        },
+        TelegramError::Transport(_) | TelegramError::Http(_) => "transport",
+        TelegramError::Io(_) => "io",
+    }
+}
+
 /// Callback invoked once, with the locked-in user id, the first time the bot
 /// accepts a user while in "lock to first user" mode. Used to persist the
 /// binding so a restart keeps the same owner.
@@ -240,7 +282,8 @@ impl TelegramClient {
             Ok(id) => id,
             Err(error) if is_parse_entity_error(&error) => {
                 tracing::warn!(
-                    error = %error,
+                    chat_id,
+                    error_class = telegram_error_class(&error),
                     "Telegram rejected HTML parse, retrying as plain text"
                 );
                 self.send_message_with_retry(chat_id, text, None, reply_markup)
@@ -277,9 +320,11 @@ impl TelegramClient {
                     // Do not log the error itself: reqwest errors include the
                     // request URL, which contains the bot token.
                     tracing::warn!(
+                        chat_id,
                         attempt,
                         max_attempts = SEND_MESSAGE_MAX_ATTEMPTS,
                         delay_ms = delay.as_millis() as u64,
+                        error_class = telegram_error_class(&error),
                         "Telegram send failed; retrying"
                     );
                     tokio::time::sleep(delay).await;
@@ -1885,6 +1930,8 @@ pub struct TelegramToolContext {
     /// Shared outgoing-message log (from the polling [`TelegramClient`]) so that
     /// messages Lethe sends via tools are also attributable to later reactions.
     pub sent_messages: Option<SharedSentMessageLog>,
+    /// Safe correlation IDs for diagnostics on tool-driven sends.
+    pub trace: Option<TelegramSendTrace>,
 }
 
 impl TelegramToolContext {
@@ -1945,6 +1992,18 @@ impl TelegramToolContext {
             }
             return serde_json::to_string_pretty(&payload).unwrap();
         }
+        let trace = self.trace.as_ref();
+        let started = Instant::now();
+        tracing::info!(
+            chat_id = self.chat_id,
+            user_id = ?self.user_id,
+            turn_id = ?trace.map(|value| value.turn_id.as_str()),
+            source = trace.map_or("tool_egress", |value| value.source.as_str()),
+            via = "telegram_send_message",
+            update_id = ?trace.and_then(|value| value.update_id),
+            incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+            "telegram send attempted"
+        );
         match send_message_blocking(
             &self.token,
             self.chat_id,
@@ -1953,6 +2012,18 @@ impl TelegramToolContext {
             reply_markup.as_ref(),
         ) {
             Ok(message_id) => {
+                tracing::info!(
+                    chat_id = self.chat_id,
+                    user_id = ?self.user_id,
+                    turn_id = ?trace.map(|value| value.turn_id.as_str()),
+                    source = trace.map_or("tool_egress", |value| value.source.as_str()),
+                    via = "telegram_send_message",
+                    update_id = ?trace.and_then(|value| value.update_id),
+                    incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+                    outgoing_message_id = message_id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send completed"
+                );
                 self.remember_sent_message(message_id, text);
                 if let (Some(reply_markup), Some(user_id)) = (&reply_markup, self.user_id) {
                     register_pending_reply_keyboard(
@@ -1969,7 +2040,21 @@ impl TelegramToolContext {
                 }))
                 .unwrap()
             }
-            Err(error) => error_payload(&error.to_string()),
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = self.chat_id,
+                    user_id = ?self.user_id,
+                    turn_id = ?trace.map(|value| value.turn_id.as_str()),
+                    source = trace.map_or("tool_egress", |value| value.source.as_str()),
+                    via = "telegram_send_message",
+                    update_id = ?trace.and_then(|value| value.update_id),
+                    incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+                    error_class = telegram_error_class(&error),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send failed"
+                );
+                error_payload(&error.to_string())
+            }
         }
     }
 
@@ -1990,6 +2075,18 @@ impl TelegramToolContext {
             }))
             .unwrap();
         }
+        let trace = self.trace.as_ref();
+        let started = Instant::now();
+        tracing::info!(
+            chat_id = self.chat_id,
+            user_id = ?self.user_id,
+            turn_id = ?trace.map(|value| value.turn_id.as_str()),
+            source = trace.map_or("tool_egress", |value| value.source.as_str()),
+            via = "telegram_send_file",
+            update_id = ?trace.and_then(|value| value.update_id),
+            incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+            "telegram send attempted"
+        );
         let result = if plan.is_url {
             send_file_url_blocking(&self.token, self.chat_id, &plan, caption)
         } else {
@@ -1997,6 +2094,18 @@ impl TelegramToolContext {
         };
         match result {
             Ok(message_id) => {
+                tracing::info!(
+                    chat_id = self.chat_id,
+                    user_id = ?self.user_id,
+                    turn_id = ?trace.map(|value| value.turn_id.as_str()),
+                    source = trace.map_or("tool_egress", |value| value.source.as_str()),
+                    via = "telegram_send_file",
+                    update_id = ?trace.and_then(|value| value.update_id),
+                    incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+                    outgoing_message_id = message_id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send completed"
+                );
                 self.remember_sent_message(message_id, caption);
                 serde_json::to_string_pretty(&json!({
                     "success": true,
@@ -2007,7 +2116,21 @@ impl TelegramToolContext {
                 }))
                 .unwrap()
             }
-            Err(error) => error_payload(&error.to_string()),
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = self.chat_id,
+                    user_id = ?self.user_id,
+                    turn_id = ?trace.map(|value| value.turn_id.as_str()),
+                    source = trace.map_or("tool_egress", |value| value.source.as_str()),
+                    via = "telegram_send_file",
+                    update_id = ?trace.and_then(|value| value.update_id),
+                    incoming_message_id = ?trace.and_then(|value| value.incoming_message_id),
+                    error_class = telegram_error_class(&error),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send failed"
+                );
+                error_payload(&error.to_string())
+            }
         }
     }
 
@@ -2669,6 +2792,7 @@ mod tests {
             guard: Some(guard.clone()),
             dry_run: true,
             sent_messages: None,
+            trace: None,
         };
 
         let payload = context.react("🔥", 77);
@@ -3000,6 +3124,7 @@ mod tests {
             guard: None,
             dry_run: true,
             sent_messages: None,
+            trace: None,
         };
 
         let message: serde_json::Value = serde_json::from_str(&context.send_message(
