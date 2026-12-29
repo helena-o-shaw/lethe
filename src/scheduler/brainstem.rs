@@ -114,7 +114,10 @@ pub async fn run(
         )
         .await
         {
-            tracing::warn!(error = ?error, "brainstem heartbeat tick failed");
+            tracing::warn!(
+                error_class = crate::llm::classify_error(&error).as_str(),
+                "brainstem heartbeat tick failed"
+            );
         }
     }
 }

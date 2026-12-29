@@ -24,10 +24,12 @@ use lethe::conversation::transcription::{
 use lethe::conversation::{ConversationManager, ProcessCallback, ProcessContext};
 use lethe::interfaces::telegram::{
     FirstUserLockCallback, IncomingTelegramCallback, IncomingTelegramText, SharedTelegramTurnGuard,
-    TelegramClient, TelegramToolContext, TelegramTurnGuard, TelegramTypingObserver,
-    VisibleTelegramChannel, forget_pending_reply_keyboard_match, image_mime_type_from_path,
-    is_emoji_only_reply, pending_reply_keyboard_matches, split_telegram_messages,
+    TelegramClient, TelegramError, TelegramSendTrace, TelegramToolContext, TelegramTurnGuard,
+    TelegramTypingObserver, VisibleTelegramChannel, forget_pending_reply_keyboard_match,
+    image_mime_type_from_path, is_emoji_only_reply, pending_reply_keyboard_matches,
+    split_telegram_messages, telegram_error_class,
 };
+use lethe::llm::{ErrorClass, classify_error};
 use lethe::memory::MessageRole;
 use lethe::memory::message_metadata::{
     MessageKind, MessageVisibility, annotate_map, metadata_value as message_metadata_value,
@@ -220,12 +222,20 @@ pub async fn run_telegram_with_agent(
                 match emission {
                     Ok(BrainstemEmission { message, .. }) => {
                         if let Some(chat_id) = target_chat_id {
+                            let trace = TelegramSendTrace::new(new_turn_id(), "brainstem_proactive");
                             if let Err(error) = send_telegram_messages_with_delays(
                                 &client,
                                 chat_id,
                                 split_telegram_messages(&message),
+                                Some(&trace),
                             ).await {
-                                tracing::warn!(error = %error, "brainstem emission to telegram failed");
+                                tracing::warn!(
+                                    chat_id,
+                                    turn_id = %trace.turn_id,
+                                    source = %trace.source,
+                                    error_class = classify_telegram_send_error(&error),
+                                    "brainstem emission to telegram failed"
+                                );
                             }
                         } else {
                             tracing::debug!("brainstem emission dropped: no target chat yet");
@@ -498,13 +508,102 @@ fn metadata_map_from_value(
 }
 
 const OUT_OF_CREDITS_MESSAGE: &str = "You're out of credits. Top up to keep chatting with Lethe.";
+const TURN_FAILED_MESSAGE: &str =
+    "I couldn't finish that reply because the model request failed. Please try again.";
+const HEARTBEAT_FAILED_MESSAGE: &str =
+    "I couldn't finish the heartbeat check because the model request failed. Please try again.";
+
+fn new_turn_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn metadata_i64_value(metadata: Option<&serde_json::Value>, key: &str) -> Option<i64> {
+    metadata
+        .and_then(serde_json::Value::as_object)
+        .and_then(|map| metadata_i64(map, key))
+}
+
+fn classify_telegram_send_error(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<TelegramError>() {
+            return telegram_error_class(error);
+        }
+    }
+    classify_error(error).as_str()
+}
 
 /// True when an LLM turn failed because the user is out of credits — the hosted
 /// metering proxy rejects the call with HTTP 402 and this message. Lets the
 /// Telegram path surface a clear note instead of failing silently.
 fn error_is_out_of_credits(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}");
-    text.contains("Out of credits") || text.contains("402 Payment Required")
+    classify_error(error) == ErrorClass::OutOfCredits
+}
+
+async fn handle_telegram_turn_failure(
+    client: &TelegramClient,
+    agent: &Agent,
+    chat_id: i64,
+    trace: &TelegramSendTrace,
+    error: &anyhow::Error,
+    elapsed_ms: u64,
+) {
+    let error_class = classify_error(error);
+    tracing::warn!(
+        turn_id = %trace.turn_id,
+        chat_id,
+        update_id = ?trace.update_id,
+        incoming_message_id = ?trace.incoming_message_id,
+        source = %trace.source,
+        error_class = error_class.as_str(),
+        elapsed_ms,
+        "telegram turn failed"
+    );
+    let notice = if error_class == ErrorClass::OutOfCredits {
+        OUT_OF_CREDITS_MESSAGE
+    } else {
+        TURN_FAILED_MESSAGE
+    };
+    match send_telegram_messages_with_delays(
+        client,
+        chat_id,
+        split_telegram_messages(notice),
+        Some(trace),
+    )
+    .await
+    {
+        Ok(_) => {
+            agent.emit_conversation_event(
+                "message",
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": notice,
+                    "source": "telegram",
+                }),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                turn_id = %trace.turn_id,
+                chat_id,
+                update_id = ?trace.update_id,
+                incoming_message_id = ?trace.incoming_message_id,
+                source = %trace.source,
+                error_class = classify_telegram_send_error(&error),
+                "telegram failure notice send failed"
+            );
+        }
+    }
+}
+
+async fn send_telegram_message_with_trace(
+    client: &TelegramClient,
+    chat_id: i64,
+    text: &str,
+    trace: &TelegramSendTrace,
+) -> Result<()> {
+    send_telegram_messages_with_delays(client, chat_id, split_telegram_messages(text), Some(trace))
+        .await
+        .map(|_| ())
 }
 
 fn telegram_process_callback(
@@ -519,9 +618,19 @@ fn telegram_process_callback(
         let settings = settings.clone();
         let options = options.clone();
         Box::pin(async move {
+            let trace = TelegramSendTrace::new(context.turn_id.clone(), "telegram_conversation")
+                .with_ids(
+                    metadata_i64(&context.metadata, "update_id"),
+                    metadata_i64(&context.metadata, "message_id"),
+                );
+            let started = Instant::now();
             tracing::info!(
+                turn_id = %trace.turn_id,
                 chat_id = context.chat_id,
                 user_id = context.user_id,
+                update_id = ?trace.update_id,
+                message_id = ?trace.incoming_message_id,
+                source = %trace.source,
                 attachments = context.attachments.len(),
                 message_chars = context.message.chars().count(),
                 "telegram conversation turn started"
@@ -548,6 +657,7 @@ fn telegram_process_callback(
                     guard: Some(guard.clone()),
                     dry_run: false,
                     sent_messages: Some(client.sent_message_log()),
+                    trace: Some(trace.clone()),
                 }),
                 observer: Some(Arc::new(TelegramTypingObserver::new(
                     settings.telegram.bot_token.clone(),
@@ -567,23 +677,16 @@ fn telegram_process_callback(
                     Ok(response) => response,
                     Err(error) => {
                         let error = anyhow::Error::new(error);
-                        // Don't fail silently when the user is out of credits — the
-                        // hosted metering proxy rejects the LLM call with 402; reply.
-                        if error_is_out_of_credits(&error) {
-                            let _ = client
-                                .send_message(context.chat_id, OUT_OF_CREDITS_MESSAGE)
-                                .await;
-                            agent.emit_conversation_event(
-                                "message",
-                                serde_json::json!({
-                                    "role": "assistant",
-                                    "content": OUT_OF_CREDITS_MESSAGE,
-                                    "source": "telegram",
-                                }),
-                            );
-                            return Ok(());
-                        }
-                        return Err(error);
+                        handle_telegram_turn_failure(
+                            &client,
+                            &agent,
+                            context.chat_id,
+                            &trace,
+                            &error,
+                            started.elapsed().as_millis() as u64,
+                        )
+                        .await;
+                        return Ok(());
                     }
                 };
             // Deliver the completed reply even if a new message set the
@@ -592,12 +695,22 @@ fn telegram_process_callback(
             // queued message is processed after this turn (same contract as
             // the API transport).
             tracing::info!(
+                turn_id = %trace.turn_id,
                 chat_id = context.chat_id,
+                update_id = ?trace.update_id,
+                message_id = ?trace.incoming_message_id,
+                source = %trace.source,
                 response_chars = response.chars().count(),
                 "telegram conversation turn completed"
             );
-            send_guarded_telegram_final_response(&client, context.chat_id, &response, guard)
-                .await?;
+            send_guarded_telegram_final_response(
+                &client,
+                context.chat_id,
+                &response,
+                guard,
+                &trace,
+            )
+            .await?;
             agent.emit_conversation_event(
                 "message",
                 serde_json::json!({
@@ -622,12 +735,18 @@ async fn handle_telegram_runtime_command(
     let Some(command) = parse_telegram_runtime_command(&incoming.text) else {
         return Ok(false);
     };
+    let trace = TelegramSendTrace::new(new_turn_id(), "telegram_command")
+        .with_ids(Some(incoming.update_id), Some(incoming.message_id));
 
     match command {
         TelegramRuntimeCommand::Start | TelegramRuntimeCommand::Help => {
-            client
-                .send_message(incoming.chat_id, &telegram_help_text(settings))
-                .await?;
+            send_telegram_message_with_trace(
+                client,
+                incoming.chat_id,
+                &telegram_help_text(settings),
+                &trace,
+            )
+            .await?;
         }
         TelegramRuntimeCommand::Status => {
             let mut status = telegram_status_text(agent, settings).await?;
@@ -635,7 +754,7 @@ async fn handle_telegram_runtime_command(
             status.push_str(
                 &telegram_conversation_status_text(conversation_manager, incoming.chat_id).await,
             );
-            client.send_message(incoming.chat_id, &status).await?;
+            send_telegram_message_with_trace(client, incoming.chat_id, &status, &trace).await?;
         }
         TelegramRuntimeCommand::Stop => {
             let message = if let Some(manager) = conversation_manager {
@@ -647,7 +766,7 @@ async fn handle_telegram_runtime_command(
             } else {
                 "Nothing to cancel in this Rust polling mode."
             };
-            client.send_message(incoming.chat_id, message).await?;
+            send_telegram_message_with_trace(client, incoming.chat_id, message, &trace).await?;
         }
         TelegramRuntimeCommand::Heartbeat => {
             // Manual trigger flows through Brainstem so it stays the
@@ -655,37 +774,60 @@ async fn handle_telegram_runtime_command(
             // (this same telegram loop) will receive any proactive
             // emission and forward it to the user — no special path
             // needed here beyond firing the tick.
-            client
-                .send_message(incoming.chat_id, "Triggering brainstem tick...")
-                .await?;
+            send_telegram_message_with_trace(
+                client,
+                incoming.chat_id,
+                "Triggering brainstem tick...",
+                &trace,
+            )
+            .await?;
             match brainstem::trigger_once(agent, settings, options).await {
                 Ok(Some(message)) => {
                     send_telegram_messages_with_delays(
                         client,
                         incoming.chat_id,
                         split_telegram_messages(&message),
+                        Some(&trace),
                     )
                     .await?;
                 }
                 Ok(None) => {
-                    client
-                        .send_message(incoming.chat_id, "Brainstem: nothing to say.")
-                        .await?;
+                    send_telegram_message_with_trace(
+                        client,
+                        incoming.chat_id,
+                        "Brainstem: nothing to say.",
+                        &trace,
+                    )
+                    .await?;
                 }
                 Err(error) => {
-                    client
-                        .send_message(incoming.chat_id, &format!("Heartbeat failed: {error}"))
+                    let error_class = classify_error(&error);
+                    tracing::warn!(
+                        turn_id = %trace.turn_id,
+                        chat_id = incoming.chat_id,
+                        update_id = incoming.update_id,
+                        message_id = incoming.message_id,
+                        source = %trace.source,
+                        error_class = error_class.as_str(),
+                        "telegram heartbeat command failed"
+                    );
+                    let notice = if error_class == ErrorClass::OutOfCredits {
+                        OUT_OF_CREDITS_MESSAGE
+                    } else {
+                        HEARTBEAT_FAILED_MESSAGE
+                    };
+                    send_telegram_message_with_trace(client, incoming.chat_id, notice, &trace)
                         .await?;
                 }
             }
         }
         TelegramRuntimeCommand::Model(model) => {
             let response = telegram_model_text(agent, TelegramModelSlot::Main, model.as_deref())?;
-            client.send_message(incoming.chat_id, &response).await?;
+            send_telegram_message_with_trace(client, incoming.chat_id, &response, &trace).await?;
         }
         TelegramRuntimeCommand::Aux(model) => {
             let response = telegram_model_text(agent, TelegramModelSlot::Aux, model.as_deref())?;
-            client.send_message(incoming.chat_id, &response).await?;
+            send_telegram_message_with_trace(client, incoming.chat_id, &response, &trace).await?;
         }
     }
 
@@ -701,10 +843,13 @@ async fn handle_telegram_turn(
     process_callback: Option<ProcessCallback>,
     turn: TelegramTurnInput,
 ) -> Result<()> {
+    let incoming_update_id = metadata_i64_value(turn.metadata.as_ref(), "update_id");
     tracing::info!(
         chat_id = turn.chat_id,
         user_id = turn.user_id,
+        update_id = ?incoming_update_id,
         message_id = turn.message_id,
+        source = "telegram_direct",
         attachments = turn.attachments.len(),
         message_chars = turn.content.chars().count(),
         "telegram turn started"
@@ -731,6 +876,9 @@ async fn handle_telegram_turn(
         metadata,
         attachments,
     } = turn;
+    let trace = TelegramSendTrace::new(new_turn_id(), "telegram_direct")
+        .with_ids(incoming_update_id, Some(message_id));
+    let started = Instant::now();
     let guard = Arc::new(Mutex::new(TelegramTurnGuard::new()));
     let runtime = ToolRuntime {
         telegram: Some(TelegramToolContext {
@@ -741,6 +889,7 @@ async fn handle_telegram_turn(
             guard: Some(guard.clone()),
             dry_run: false,
             sent_messages: Some(client.sent_message_log()),
+            trace: Some(trace.clone()),
         }),
         observer: Some(Arc::new(TelegramTypingObserver::new(
             settings.telegram.bot_token.clone(),
@@ -755,13 +904,32 @@ async fn handle_telegram_turn(
     if let Some(metadata) = metadata {
         req = req.with_metadata(metadata);
     }
-    let response = with_telegram_typing(client, chat_id, agent.chat_once(req)).await?;
+    let response = match with_telegram_typing(client, chat_id, agent.chat_once(req)).await {
+        Ok(response) => response,
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            handle_telegram_turn_failure(
+                client,
+                agent,
+                chat_id,
+                &trace,
+                &error,
+                started.elapsed().as_millis() as u64,
+            )
+            .await;
+            return Ok(());
+        }
+    };
     tracing::info!(
+        turn_id = %trace.turn_id,
         chat_id,
+        update_id = ?trace.update_id,
+        message_id = ?trace.incoming_message_id,
+        source = %trace.source,
         response_chars = response.chars().count(),
         "telegram turn completed"
     );
-    send_guarded_telegram_final_response(client, chat_id, &response, guard).await?;
+    send_guarded_telegram_final_response(client, chat_id, &response, guard, &trace).await?;
     Ok(())
 }
 
@@ -846,7 +1014,11 @@ fn spawn_telegram_actor_update_monitor(
             )
             .await
             {
-                tracing::warn!(error = %error, "actor update cortex turn failed");
+                tracing::warn!(
+                    chat_id,
+                    error_class = classify_error(&error).as_str(),
+                    "actor update cortex turn failed"
+                );
             }
         }
     }))
@@ -860,6 +1032,15 @@ async fn process_telegram_actor_updates(
     chat_id: i64,
     updates: &[ActorNamedEvent],
 ) -> Result<()> {
+    let trace = TelegramSendTrace::new(new_turn_id(), "actor_update");
+    let started = Instant::now();
+    tracing::info!(
+        turn_id = %trace.turn_id,
+        chat_id,
+        source = %trace.source,
+        event_count = updates.len(),
+        "telegram actor update turn started"
+    );
     let guard = Arc::new(Mutex::new(TelegramTurnGuard::new()));
     let runtime = ToolRuntime {
         telegram: Some(TelegramToolContext {
@@ -870,6 +1051,7 @@ async fn process_telegram_actor_updates(
             guard: Some(guard.clone()),
             dry_run: false,
             sent_messages: Some(client.sent_message_log()),
+            trace: Some(trace.clone()),
         }),
         observer: Some(Arc::new(TelegramTypingObserver::new(
             settings.telegram.bot_token.clone(),
@@ -886,15 +1068,39 @@ async fn process_telegram_actor_updates(
             MessageKind::ActorUpdate,
             "actor_update",
         ));
-    let response = with_telegram_typing(client, chat_id, agent.chat_once(req)).await?;
+    let response = match with_telegram_typing(client, chat_id, agent.chat_once(req)).await {
+        Ok(response) => response,
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            tracing::warn!(
+                turn_id = %trace.turn_id,
+                chat_id,
+                source = %trace.source,
+                event_count = updates.len(),
+                error_class = classify_error(&error).as_str(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "telegram actor update turn failed"
+            );
+            return Err(error);
+        }
+    };
     // Match Python heartbeat: the synthetic prompt explicitly instructs the
     // model to reply with literal "ok" when there's nothing to surface.
     // Anything else is forwarded. This is a sentinel contract, not pattern
     // matching arbitrary acknowledgments.
     let is_idle_ack = response.trim().eq_ignore_ascii_case("ok");
     if !is_idle_ack {
-        send_guarded_telegram_final_response(client, chat_id, &response, guard).await?;
+        send_guarded_telegram_final_response(client, chat_id, &response, guard, &trace).await?;
     }
+    tracing::info!(
+        turn_id = %trace.turn_id,
+        chat_id,
+        source = %trace.source,
+        event_count = updates.len(),
+        response_chars = response.chars().count(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "telegram actor update turn completed"
+    );
     if !response.trim().is_empty() {
         agent.memory().messages.add(
             MessageRole::Assistant,
@@ -1130,12 +1336,15 @@ async fn process_telegram_once(
             let (content_type, attachment) = match photo_result {
                 Ok(value) => value,
                 Err(error) => {
-                    client
-                        .send_message(
-                            incoming.chat_id,
-                            &format!("Failed to process photo: {error}"),
-                        )
-                        .await?;
+                    let trace = TelegramSendTrace::new(new_turn_id(), "telegram_media_error")
+                        .with_ids(Some(incoming.update_id), Some(incoming.message_id));
+                    send_telegram_message_with_trace(
+                        client,
+                        incoming.chat_id,
+                        &format!("Failed to process photo: {error}"),
+                        &trace,
+                    )
+                    .await?;
                     processed += 1;
                     continue;
                 }
@@ -1170,9 +1379,15 @@ async fn process_telegram_once(
             }
             last_chat_id = Some(incoming.chat_id);
             if !settings.telegram.transcription_enabled {
-                client
-                    .send_message(incoming.chat_id, "Voice transcription is disabled.")
-                    .await?;
+                let trace = TelegramSendTrace::new(new_turn_id(), "telegram_media_status")
+                    .with_ids(Some(incoming.update_id), Some(incoming.message_id));
+                send_telegram_message_with_trace(
+                    client,
+                    incoming.chat_id,
+                    "Voice transcription is disabled.",
+                    &trace,
+                )
+                .await?;
                 processed += 1;
                 continue;
             }
@@ -1203,12 +1418,15 @@ async fn process_telegram_once(
             let (transcript, provider, model) = match transcript_result {
                 Ok(value) => value,
                 Err(error) => {
-                    client
-                        .send_message(
-                            incoming.chat_id,
-                            &format!("Failed to transcribe audio: {error}"),
-                        )
-                        .await?;
+                    let trace = TelegramSendTrace::new(new_turn_id(), "telegram_media_error")
+                        .with_ids(Some(incoming.update_id), Some(incoming.message_id));
+                    send_telegram_message_with_trace(
+                        client,
+                        incoming.chat_id,
+                        &format!("Failed to transcribe audio: {error}"),
+                        &trace,
+                    )
+                    .await?;
                     processed += 1;
                     continue;
                 }
@@ -1256,12 +1474,15 @@ async fn process_telegram_once(
             let file_path = match document_result {
                 Ok(path) => path,
                 Err(error) => {
-                    client
-                        .send_message(
-                            incoming.chat_id,
-                            &format!("Failed to download file: {error}"),
-                        )
-                        .await?;
+                    let trace = TelegramSendTrace::new(new_turn_id(), "telegram_media_error")
+                        .with_ids(Some(incoming.update_id), Some(incoming.message_id));
+                    send_telegram_message_with_trace(
+                        client,
+                        incoming.chat_id,
+                        &format!("Failed to download file: {error}"),
+                        &trace,
+                    )
+                    .await?;
                     processed += 1;
                     continue;
                 }
@@ -1368,7 +1589,18 @@ async fn send_guarded_telegram_final_response(
     chat_id: i64,
     response: &str,
     guard: SharedTelegramTurnGuard,
+    trace: &TelegramSendTrace,
 ) -> Result<()> {
+    tracing::info!(
+        turn_id = %trace.turn_id,
+        chat_id,
+        update_id = ?trace.update_id,
+        incoming_message_id = ?trace.incoming_message_id,
+        source = %trace.source,
+        response_chars = response.chars().count(),
+        "telegram final response send started"
+    );
+    let started = Instant::now();
     let (pending_reactions, channel) = {
         let mut guard = guard
             .lock()
@@ -1387,11 +1619,54 @@ async fn send_guarded_telegram_final_response(
                 .await
                 .unwrap_or(false)
             {
+                tracing::info!(
+                    turn_id = %trace.turn_id,
+                    chat_id,
+                    update_id = ?trace.update_id,
+                    incoming_message_id = ?trace.incoming_message_id,
+                    source = %trace.source,
+                    delivery_mode = "reaction",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram final response sent"
+                );
                 return Ok(());
             }
         }
-        send_telegram_messages_with_delays(client, chat_id, split_telegram_messages(response))
-            .await?;
+        let message_ids = match send_telegram_messages_with_delays(
+            client,
+            chat_id,
+            split_telegram_messages(response),
+            Some(trace),
+        )
+        .await
+        {
+            Ok(message_ids) => message_ids,
+            Err(error) => {
+                tracing::warn!(
+                    turn_id = %trace.turn_id,
+                    chat_id,
+                    update_id = ?trace.update_id,
+                    incoming_message_id = ?trace.incoming_message_id,
+                    source = %trace.source,
+                    delivery_mode = "reply",
+                    error_class = classify_telegram_send_error(&error),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram final response send failed"
+                );
+                return Err(error);
+            }
+        };
+        tracing::info!(
+            turn_id = %trace.turn_id,
+            chat_id,
+            update_id = ?trace.update_id,
+            incoming_message_id = ?trace.incoming_message_id,
+            source = %trace.source,
+            delivery_mode = "reply",
+            outgoing_message_ids = ?message_ids,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "telegram final response sent"
+        );
         return Ok(());
     }
 
@@ -1402,10 +1677,45 @@ async fn send_guarded_telegram_final_response(
             .unwrap_or(false);
     }
 
+    let mut message_ids = Vec::new();
     if !response.trim().is_empty() {
-        send_telegram_messages_with_delays(client, chat_id, split_telegram_messages(response))
-            .await?;
+        message_ids = match send_telegram_messages_with_delays(
+            client,
+            chat_id,
+            split_telegram_messages(response),
+            Some(trace),
+        )
+        .await
+        {
+            Ok(message_ids) => message_ids,
+            Err(error) => {
+                tracing::warn!(
+                    turn_id = %trace.turn_id,
+                    chat_id,
+                    update_id = ?trace.update_id,
+                    incoming_message_id = ?trace.incoming_message_id,
+                    source = %trace.source,
+                    delivery_mode = "reply",
+                    error_class = classify_telegram_send_error(&error),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram final response send failed"
+                );
+                return Err(error);
+            }
+        };
     }
+    tracing::info!(
+        turn_id = %trace.turn_id,
+        chat_id,
+        update_id = ?trace.update_id,
+        incoming_message_id = ?trace.incoming_message_id,
+        source = %trace.source,
+        delivery_mode = "reply",
+        chunks = message_ids.len(),
+        outgoing_message_ids = ?message_ids,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "telegram final response sent"
+    );
     Ok(())
 }
 
@@ -1413,17 +1723,67 @@ async fn send_telegram_messages_with_delays(
     client: &TelegramClient,
     chat_id: i64,
     chunks: Vec<String>,
-) -> Result<()> {
+    trace: Option<&TelegramSendTrace>,
+) -> Result<Vec<i64>> {
     let total = chunks.len();
+    let turn_id = trace.map(|value| value.turn_id.as_str());
+    let source = trace.map_or("telegram", |value| value.source.as_str());
+    let update_id = trace.and_then(|value| value.update_id);
+    let incoming_message_id = trace.and_then(|value| value.incoming_message_id);
+    let mut message_ids = Vec::with_capacity(total);
     for (index, chunk) in chunks.into_iter().enumerate() {
-        client.send_message(chat_id, &chunk).await?;
+        let chunk_chars = chunk.chars().count();
+        let started = Instant::now();
+        tracing::info!(
+            turn_id = ?turn_id,
+            chat_id,
+            update_id = ?update_id,
+            incoming_message_id = ?incoming_message_id,
+            source,
+            chunk_index = index + 1,
+            chunk_total = total,
+            chunk_chars,
+            "telegram send attempted"
+        );
+        match client.send_message(chat_id, &chunk).await {
+            Ok(message_id) => {
+                message_ids.push(message_id);
+                tracing::info!(
+                    turn_id = ?turn_id,
+                    chat_id,
+                    update_id = ?update_id,
+                    incoming_message_id = ?incoming_message_id,
+                    source,
+                    chunk_index = index + 1,
+                    chunk_total = total,
+                    outgoing_message_id = message_id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send completed"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    turn_id = ?turn_id,
+                    chat_id,
+                    update_id = ?update_id,
+                    incoming_message_id = ?incoming_message_id,
+                    source,
+                    chunk_index = index + 1,
+                    chunk_total = total,
+                    error_class = telegram_error_class(&error),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "telegram send failed"
+                );
+                return Err(error.into());
+            }
+        }
         if index + 1 < total {
             let delay = telegram_inter_message_delay(&chunk);
             let _ = client.send_chat_action(chat_id, "typing").await;
             tokio::time::sleep(delay).await;
         }
     }
-    Ok(())
+    Ok(message_ids)
 }
 
 fn telegram_inter_message_delay(chunk: &str) -> std::time::Duration {
@@ -1767,6 +2127,39 @@ mod tests {
         }
     }
 
+    async fn start_mock_llm_stream_error() -> MockLlmServer {
+        start_mock_llm_stream_error_with_message("context_length_exceeded").await
+    }
+
+    async fn start_mock_llm_stream_error_with_message(message: &str) -> MockLlmServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_clone = requests.clone();
+        let message = message.to_string();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = requests_clone.clone();
+                let message = message.clone();
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut stream).await;
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = format!(
+                        "data: {{\"error\":{{\"message\":\"{message}\",\"type\":\"invalid_request_error\"}}}}\n\n"
+                    );
+                    write_http_response(&mut stream, "text/event-stream", &body).await;
+                });
+            }
+        });
+        MockLlmServer {
+            base_url: format!("http://{addr}/v1"),
+            first_started: Arc::new(tokio::sync::Notify::new()),
+            release_first: Arc::new(tokio::sync::Notify::new()),
+            requests,
+            task,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn long_reply_retries_transient_http_failure_and_delivers_all_chunks() {
         let telegram = start_mock_telegram_failing_send(Some(2)).await;
@@ -1822,6 +2215,123 @@ mod tests {
             "a transient send failure must not drop the rest of a long reply"
         );
         assert_eq!(sent.iter().map(String::len).sum::<usize>(), 9000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_turn_sends_a_safe_notice_instead_of_silence() {
+        let telegram = start_mock_telegram().await;
+        let llm = start_mock_llm_stream_error().await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = lethe::config::test_settings(tmp.path());
+        settings.llm.llm_model = "test-model".to_string();
+        settings.llm.llm_model_aux = "test-model".to_string();
+        settings.llm.llm_provider = "openai".to_string();
+        settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
+        settings.telegram.bot_token = "test-token".to_string();
+        settings.background.actors_enabled = false;
+        settings.background.hippocampus_enabled = false;
+        settings.background.curator_enabled = false;
+        settings.background.heartbeat_enabled = false;
+        settings.background.debounce_seconds = 0.02;
+
+        let agent = Arc::new(Agent::from_settings(settings.clone()).unwrap());
+        let client = TelegramClient::new("test-token", vec![7])
+            .unwrap()
+            .with_api_base(telegram.base_url.clone());
+        let options = AgentOptions {
+            use_hippocampus: false,
+            ..Default::default()
+        };
+        let manager = ConversationManager::new(Duration::from_millis(20));
+        let callback = telegram_process_callback(client, agent, settings, options);
+        let metadata = serde_json::Map::from_iter([
+            ("update_id".to_string(), json!(501)),
+            ("message_id".to_string(), json!(601)),
+        ]);
+
+        manager
+            .add_message(100, 7, "question", Some(metadata), Some(callback))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !manager.is_processing(100).await
+                    && !manager.is_debouncing(100).await
+                    && manager.pending_count(100).await == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let sent = telegram.sent_messages.lock().await.clone();
+        assert_eq!(sent, vec![TURN_FAILED_MESSAGE.to_string()]);
+        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_failure_sends_a_safe_notice_without_provider_error_text() {
+        let telegram = start_mock_telegram().await;
+        let llm = start_mock_llm_stream_error_with_message(
+            "context_length_exceeded secret-provider-body https://internal.example?token=abc123",
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = lethe::config::test_settings(tmp.path());
+        settings.llm.llm_model = "test-model".to_string();
+        settings.llm.llm_model_aux = "test-model".to_string();
+        settings.llm.llm_provider = "openai".to_string();
+        settings.llm.llm_api_base = llm.base_url.clone();
+        settings.llm.openai_api_key = "test-key".to_string();
+        settings.telegram.bot_token = "test-token".to_string();
+        settings.background.actors_enabled = false;
+        settings.background.hippocampus_enabled = false;
+        settings.background.curator_enabled = false;
+        settings.background.heartbeat_enabled = false;
+        settings.background.debounce_seconds = 0.02;
+
+        let agent = Agent::from_settings(settings.clone()).unwrap();
+        let client = TelegramClient::new("test-token", vec![7])
+            .unwrap()
+            .with_api_base(telegram.base_url.clone());
+        let options = AgentOptions {
+            use_hippocampus: false,
+            ..Default::default()
+        };
+        let incoming = IncomingTelegramText {
+            update_id: 501,
+            chat_id: 100,
+            user_id: 7,
+            message_id: 601,
+            text: "/heartbeat".to_string(),
+        };
+
+        let handled =
+            handle_telegram_runtime_command(&client, &agent, &settings, &incoming, &options, None)
+                .await
+                .unwrap();
+        assert!(handled);
+
+        let sent = telegram.sent_messages.lock().await.clone();
+        assert_eq!(
+            sent,
+            vec![
+                "Triggering brainstem tick...".to_string(),
+                HEARTBEAT_FAILED_MESSAGE.to_string(),
+            ]
+        );
+        assert!(
+            sent.iter()
+                .all(|message| !message.contains("secret-provider-body")
+                    && !message.contains("internal.example")),
+            "provider error text must not reach the user"
+        );
+        assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

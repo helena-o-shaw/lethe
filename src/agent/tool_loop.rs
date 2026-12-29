@@ -595,6 +595,13 @@ pub(super) async fn complete_turn_with_tools_config_shared(
         &context.shell,
         runtime,
     );
+    let telegram_trace = registry
+        .runtime
+        .telegram
+        .as_ref()
+        .and_then(|context| context.trace.as_ref());
+    let turn_id = telegram_trace.map(|trace| trace.turn_id.as_str());
+    let turn_source = telegram_trace.map(|trace| trace.source.as_str());
     let mut request = build_chat_request(messages);
     let mut current_user_index = request.messages.len().saturating_sub(1);
     let mut last_text = String::new();
@@ -696,6 +703,8 @@ pub(super) async fn complete_turn_with_tools_config_shared(
             }
         }
         tracing::info!(
+            turn_id = ?turn_id,
+            source = ?turn_source,
             iteration,
             text_chars = text.chars().count(),
             tool_calls = tool_calls.len(),
