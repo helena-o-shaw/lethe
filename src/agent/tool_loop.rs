@@ -798,7 +798,7 @@ pub(super) async fn complete_turn_with_tools_config_shared(
                 iteration,
                 tool = %tool_name,
                 call_id = %call_id,
-                args = %truncate_log_text(&args_string, 1200),
+                args_chars = args_string.chars().count(),
                 "tool call started"
             );
 
